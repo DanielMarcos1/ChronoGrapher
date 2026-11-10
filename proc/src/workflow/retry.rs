@@ -9,7 +9,7 @@ use syn::{LitInt, Token, bracketed, parenthesized};
 pub enum JitterType {
     Full,
     Equal,
-    Decorrelated(ValueSource<LitInt>),
+    Decorrelated(Box<syn::Expr>),
 }
 
 impl Parse for JitterType {
@@ -23,7 +23,7 @@ impl Parse for JitterType {
                 parenthesized!(content in input);
 
                 let value = content.parse()?;
-                Ok(JitterType::Decorrelated(value))
+                Ok(JitterType::Decorrelated(Box::new(value)))
             }
 
             _ => Err(syn::Error::new(input.span(), "Unknown jitter type")),
@@ -95,21 +95,17 @@ impl ToTokens for RetryDelay {
                 jitter_type,
                 delay,
                 factor,
-            } => {
-                let expanded_method = match jitter_type {
-                    JitterType::Full => quote! {
-                        chronographer::task::frames::retryframe::JitterBackoffStrategy::full(#delay, #factor)
-                    },
-                    JitterType::Equal => quote! {
-                        chronographer::task::frames::retryframe::JitterBackoffStrategy::equal(#delay, #factor)
-                    },
-                    JitterType::Decorrelated(max) => quote! {
-                        chronographer::task::frames::retryframe::JitterBackoffStrategy::decorrelated(#delay, #factor, #max)
-                    },
-                };
-
-                expanded_method
-            }
+            } => match jitter_type {
+                JitterType::Full => quote! {
+                    chronographer::task::frames::retryframe::JitterBackoffStrategy::full(#delay, #factor)
+                },
+                JitterType::Equal => quote! {
+                    chronographer::task::frames::retryframe::JitterBackoffStrategy::equal(#delay, #factor)
+                },
+                JitterType::Decorrelated(max) => quote! {
+                    chronographer::task::frames::retryframe::JitterBackoffStrategy::decorrelated(#delay, #factor, #max)
+                },
+            },
         };
 
         tokens.append_all(expanded);

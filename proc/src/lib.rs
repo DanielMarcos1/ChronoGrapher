@@ -449,9 +449,9 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///   2. ``constant(value = DURATION)`` Same as using a plain duration / time literal.
 ///   3. ``linear(factor = DURATION_EXPR, start? = DURATION_EXPR, clamp? = DURATION_EXPR)`` Adjusts the delay between retries
 ///      based on a linear functon from the growth factor, the start and an upper bound (clamp).
-///   4. ``exponential (factor = FLOAT_EXPR, start? = DURATION_EXPR, clamp? = DURATION_EXPR)`` Adjusts the delay between
-///      retries based on an exponential function with the factor as base, the start and an upper bound (clamp).
-///   5. ``jitter(jitter_type = JITTER_TYPE, backoff = RETRY_DELAY)`` Adjusts the delay between retries
+///   4. ``exponential(factor = FLOAT_EXPR, clamp? = DURATION)`` Adjusts the delay between
+///      retries based on an exponential function with the factor as base and an optional upper bound.
+///   5. ``jitter(JITTER_TYPE, RETRY_DELAY, FLOAT_EXPR)`` Adjusts the delay between retries
 ///      based on a jittered result from the supplied backoff's results. This jitter type can be either
 ///      ``full``, ``equal`` or ``decorrelated(VALUE)`` which specify how the jitter should behave. It is
 ///      recommended to read more the article [When APIs Fail: A Developer's Journey with Retries, Back Off, and Jitter](https://dev.to/kengowada/when-apis-fail-a-developers-journey-with-retries-back-off-and-jitter-1g2f)
@@ -482,6 +482,7 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///     retry(7, linear(Duration::from_millis(300), Duration::from_secs(2))), // ... with a delay starting from 2 seconds and growing linearly
 ///     retry(3, delay = exponential(2.0)), // ... with a delay exponentially growing by 2^n
 ///     retry(11, delay = jitter(equal, 2s, 1.0)), // ... with an equally jittered delay of 2 seconds
+///     retry(2, delay = jitter(decorrelated(5.0), 2s, 1.0)), // Cap the jittered delay at 5 seconds
 ///     retry(8, when = [MyError::A | MyError::B]), // ... with an error filter matching either values "A" or "B"
 ///     retry(1, when = ![MyError::C | MyError::D]), // ... with an error filter NOT matching either values "C" or "D"
 ///     retry(4, 5s, [MyError::A | MyError::B | MyError::C]), // Retry up to 4 times with a delay of 5 seconds IF matching the errors

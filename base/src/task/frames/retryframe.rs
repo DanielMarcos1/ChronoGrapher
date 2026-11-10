@@ -73,7 +73,8 @@ impl<T: TaskError> RetryErrorFilter<T> for bool {
 /// - [`RetriableTaskFrame`] - The main intended usage of this trait
 pub trait RetryBackoffStrategy: Send + Sync + 'static {
     /// Performs the actual computing for the delay, accepting the retry count and returning
-    /// a [`Duration`] representing the delay back. Inspect [`RetryBackoffStrategy`] for more info.
+    /// a [`Duration`] representing the delay back. A [`Duration::MAX`] result stops retries and
+    /// returns the most recent task error.
     fn compute(&self, retry: u32) -> Duration;
 }
 
@@ -141,7 +142,20 @@ impl RetryBackoffStrategy for ConstantBackoffStrategy {
 /// - [`LinearBackoffStrategyConfig`] - An alternative implementation for linear delays.
 /// - [`ConstantBackoffStrategy`] - An alternative implementation for constant delays.
 /// - [`JitterBackoffStrategy`] - An alternative implementation for jittered delays.
-pub struct ExponentialBackoffStrategy(f64, f64);
+pub struct ExponentialBackoffStrategy(f64, Duration);
+
+fn nonnegative_factor(factor: f64) -> f64 {
+    if factor.is_finite() && factor >= 0.0 {
+        factor
+    } else {
+        1.0
+    }
+}
+
+// Callers supply only nonnegative seconds. A positive overflow saturates.
+fn bounded_delay(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+}
 
 impl ExponentialBackoffStrategy {
     /// A constructor method for [`ExponentialBackoffStrategy`] which only accepts an exponential
@@ -151,6 +165,7 @@ impl ExponentialBackoffStrategy {
     /// # Argument(s)
     /// The method accepts one argument, that being ``factor`` (or exponent) dictating the speed at which
     /// the exponential delay function grows.
+    /// Negative or non-finite factors are treated as 1. Results saturate at the largest representable duration.
     ///
     /// # Returns
     /// The constructed [`ExponentialBackoffStrategy`] object with the configured factor and no upper bound
@@ -160,7 +175,7 @@ impl ExponentialBackoffStrategy {
     /// - [`ExponentialBackoffStrategy::new_with`] - An alternative constructor for an upper-bounded exponential.
     /// - [`RetryBackoffStrategy`] - The main trait for computing delays.
     pub const fn new(factor: f64) -> Self {
-        Self(factor, f64::INFINITY)
+        Self(factor, Duration::MAX)
     }
 
     /// A constructor method for [`ExponentialBackoffStrategy`] which accepts an exponential
@@ -171,6 +186,7 @@ impl ExponentialBackoffStrategy {
     /// The method accepts two argument, the former being ``factor`` (or exponent) dictating the speed at which
     /// the exponential delay function grows. Whereas the latter being ``max`` is the upper bound of the
     /// function.
+    /// Negative or non-finite factors are treated as 1.
     ///
     /// # Returns
     /// The constructed [`ExponentialBackoffStrategy`] object with the configured factor and no upper bound
@@ -180,13 +196,13 @@ impl ExponentialBackoffStrategy {
     /// - [`ExponentialBackoffStrategy::new_with`] - An alternative constructor for upper-bounded exponential.
     /// - [`RetryBackoffStrategy`] - The main trait for computing delays.
     pub const fn new_with(factor: f64, max: Duration) -> Self {
-        Self(factor, max.as_secs_f64())
+        Self(factor, max)
     }
 }
 
 impl RetryBackoffStrategy for ExponentialBackoffStrategy {
     fn compute(&self, retry: u32) -> Duration {
-        Duration::from_secs_f64(self.0.powf(retry as f64).min(self.1))
+        bounded_delay(nonnegative_factor(self.0).powf(f64::from(retry))).min(self.1)
     }
 }
 
@@ -204,17 +220,10 @@ pub struct LinearBackoffStrategyConfig {
 
 impl From<LinearBackoffStrategyConfig> for LinearBackoffStrategy {
     fn from(value: LinearBackoffStrategyConfig) -> Self {
-        let start = value.start.as_secs_f64();
-        let factor = value.factor.as_secs_f64();
-        let clamp = value
-            .clamp
-            .map(|x| x.as_secs_f64())
-            .unwrap_or(f64::INFINITY);
-
         LinearBackoffStrategy {
-            start,
-            factor,
-            clamp,
+            start: value.start,
+            factor: value.factor,
+            clamp: value.clamp.unwrap_or(Duration::MAX),
         }
     }
 }
@@ -236,9 +245,9 @@ impl From<LinearBackoffStrategyConfig> for LinearBackoffStrategy {
 /// - [`ExponentialBackoffStrategy`] - An alternative implementation for exponential delays.
 /// - [`JitterBackoffStrategy`] - An alternative implementation for jittered delays.
 pub struct LinearBackoffStrategy {
-    start: f64,
-    factor: f64,
-    clamp: f64,
+    start: Duration,
+    factor: Duration,
+    clamp: Duration,
 }
 
 impl LinearBackoffStrategy {
@@ -249,7 +258,9 @@ impl LinearBackoffStrategy {
 
 impl RetryBackoffStrategy for LinearBackoffStrategy {
     fn compute(&self, retry: u32) -> Duration {
-        Duration::from_secs_f64((self.start * (retry as f64) * self.factor).min(self.clamp))
+        self.start
+            .saturating_add(self.factor.saturating_mul(retry))
+            .min(self.clamp)
     }
 }
 
@@ -382,9 +393,18 @@ impl<T: RetryBackoffStrategy> JitterBackoffStrategy<T> {
 
 impl<T: RetryBackoffStrategy> RetryBackoffStrategy for JitterBackoffStrategy<T> {
     fn compute(&self, retry: u32) -> Duration {
-        let base = self.backoff.compute(retry).mul_f64(self.factor);
-
-        let base_secs = base.as_secs_f64();
+        let base = self.backoff.compute(retry);
+        let base_secs = base.as_secs_f64() * nonnegative_factor(self.factor);
+        if bounded_delay(base_secs) == Duration::MAX {
+            // A usable explicit cap still bounds a scaled delay that overflowed.
+            let JitterType::Decorrelated(max) = self.jitter_type else {
+                return Duration::MAX;
+            };
+            if !max.is_finite() || max < 0.0 || bounded_delay(max) == Duration::MAX {
+                return Duration::MAX;
+            }
+            return bounded_delay(fastrand::f64() * max);
+        }
 
         let secs = match self.jitter_type {
             JitterType::Full => fastrand::f64() * base_secs,
@@ -396,13 +416,17 @@ impl<T: RetryBackoffStrategy> RetryBackoffStrategy for JitterBackoffStrategy<T> 
 
             JitterType::Decorrelated(max) => {
                 // TODO: This is an approximation, might get fixed in the future
-                let upper = (base_secs * 3.0).min(max);
+                let upper = if max.is_nan() || max < 0.0 {
+                    base_secs
+                } else {
+                    (base_secs * 3.0).min(max)
+                };
 
                 fastrand::f64() * upper
             }
         };
 
-        Duration::from_secs_f64(secs)
+        bounded_delay(secs)
     }
 }
 
@@ -1251,11 +1275,14 @@ impl<T: TaskFrame> TaskFrame for RetriableTaskFrame<T> {
                 .await;
             let Err(err) = &error else { return Ok(()) };
 
-            if !self.filter.filter(err) {
+            if retry == self.retries || !self.filter.filter(err) {
                 break;
             }
 
             let delay = self.backoff.compute(retry);
+            if delay == Duration::MAX {
+                break;
+            }
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
                 continue;
