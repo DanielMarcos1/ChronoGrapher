@@ -1,12 +1,10 @@
-use crate::task::{
-    OnTaskEnd, TASKHOOK_REGISTRY, Task, TaskFrame, TaskHook, TaskHookContext, TaskHookEvent,
-};
-use async_trait::async_trait;
+use crate::task::{Task, TaskFrame};
+use parking_lot::Mutex;
 use std::num::NonZeroU16;
 use std::ops::{BitAnd, BitOr, BitXor, Not};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 type ExternalFn = Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
@@ -48,25 +46,28 @@ pub struct FrameDependency {
 type RunSubscription = (Weak<AtomicU16>, Option<bool>);
 
 #[derive(Default)]
-struct DependencyTaskMonitor(Mutex<Vec<RunSubscription>>);
+pub(super) struct DependencyTaskMonitor(Mutex<Vec<RunSubscription>>);
 
-#[async_trait]
-impl TaskHook<OnTaskEnd> for DependencyTaskMonitor {
-    async fn on_event(
-        &self,
-        _ctx: &TaskHookContext,
-        payload: &<OnTaskEnd as TaskHookEvent>::Payload<'_>,
-    ) {
-        self.0.lock().unwrap().retain(|(countdown, kind)| {
+impl DependencyTaskMonitor {
+    pub(super) fn complete_run(&self, succeeded: bool) {
+        self.0.lock().retain(|(countdown, kind)| {
             let Some(countdown) = countdown.upgrade() else {
                 return false;
             };
-            if kind.is_none_or(|success| success == payload.is_none()) {
+            if kind.is_none_or(|success| success == succeeded) {
                 // The list lock serializes updates. Resolved dependencies are removed below.
                 countdown.fetch_sub(1, Ordering::Relaxed);
             }
             countdown.load(Ordering::Relaxed) != 0
         });
+    }
+
+    fn subscribe(&self, countdown: &Arc<AtomicU16>, matches_outcome: Option<bool>) {
+        let mut subscriptions = self.0.lock();
+        if subscriptions.len() == subscriptions.capacity() {
+            subscriptions.retain(|(countdown, _)| countdown.strong_count() != 0);
+        }
+        subscriptions.push((Arc::downgrade(countdown), matches_outcome));
     }
 }
 
@@ -78,15 +79,8 @@ impl FrameDependency {
         value: NonZeroU16,
         matches_outcome: Option<bool>,
     ) -> Self {
-        // Hooks of the same type are stacked, so use one monitor for every dependency on this task.
-        let monitor = TASKHOOK_REGISTRY
-            .get_or_insert::<OnTaskEnd, DependencyTaskMonitor>(&TaskHookContext(task.instance_id));
         let countdown = Arc::new(AtomicU16::new(value.get()));
-        monitor
-            .0
-            .lock()
-            .unwrap()
-            .push((Arc::downgrade(&countdown), matches_outcome));
+        task.dependencies.subscribe(&countdown, matches_outcome);
         Self {
             inner: DependencyInner::RunCountdown(countdown),
             disabled: AtomicBool::new(false),
@@ -186,5 +180,24 @@ impl Not for FrameDependency {
             inner: DependencyInner::LogicalNot(Box::new(self.inner)),
             disabled: AtomicBool::new(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DependencyTaskMonitor;
+    use std::sync::{Arc, atomic::AtomicU16};
+
+    #[test]
+    fn expired_subscriptions_are_reused_even_if_the_task_never_runs() {
+        let monitor = DependencyTaskMonitor::default();
+        let live = Arc::new(AtomicU16::new(1));
+        monitor.subscribe(&live, None);
+        for _ in 0..100 {
+            monitor.subscribe(&Arc::new(AtomicU16::new(1)), None);
+        }
+        assert!(monitor.0.lock().len() < 100);
+        monitor.complete_run(true);
+        assert!(monitor.0.lock().is_empty());
     }
 }

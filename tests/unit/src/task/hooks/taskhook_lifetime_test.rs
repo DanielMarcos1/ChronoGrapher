@@ -114,6 +114,45 @@ async fn dropping_task_does_not_destroy_a_user_owned_hook() {
     assert!(weak.upgrade().is_none());
 }
 
+#[derive(Default)]
+struct BorrowedEvent;
+
+impl TaskHookEvent for BorrowedEvent {
+    type Payload<'a> = &'a str;
+}
+
+struct BorrowingHook {
+    owner: std::sync::Weak<Task<NoOperationTaskFrame<String>>>,
+    seen: Mutex<String>,
+}
+
+#[async_trait]
+impl TaskHook<BorrowedEvent> for BorrowingHook {
+    async fn on_event(&self, _: &TaskHookContext, payload: &&str) {
+        tokio::task::yield_now().await;
+        assert!(self.owner.upgrade().is_some());
+        self.seen.lock().unwrap().push_str(payload);
+    }
+}
+
+#[tokio::test]
+async fn borrowed_event_survives_await_and_weak_back_reference_allows_cleanup() {
+    let task = Arc::new(task());
+    let hook = Arc::new(BorrowingHook {
+        owner: Arc::downgrade(&task),
+        seen: Mutex::new(String::new()),
+    });
+    task.attach_hook::<BorrowedEvent>(hook.clone()).await;
+    let payload = String::from("borrowed from this stack");
+    task.emit_hook_event::<BorrowedEvent>(&payload.as_str())
+        .await;
+    assert_eq!(*hook.seen.lock().unwrap(), payload);
+
+    drop(task);
+    assert!(hook.owner.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&hook), 1);
+}
+
 struct CaptureContext(Arc<Mutex<Option<TaskHookContext>>>);
 
 #[async_trait]
@@ -132,8 +171,69 @@ async fn context(task: &Task<NoOperationTaskFrame<String>>) -> TaskHookContext {
     task.attach_hook::<OnTaskStart>(Arc::new(CaptureContext(output.clone())))
         .await;
     task.emit_hook_event::<OnTaskStart>(&()).await;
-    let ctx = output.lock().unwrap().unwrap();
-    ctx
+    output.lock().unwrap().unwrap()
+}
+
+struct OwningHook {
+    _owner: Arc<Task<NoOperationTaskFrame<String>>>,
+}
+
+impl TaskHook<OnTaskEnd> for OwningHook {}
+
+#[tokio::test]
+async fn weak_registration_does_not_form_a_cycle_with_an_owning_hook() {
+    let task = Arc::new(task());
+    let ctx = context(&task).await;
+    let weak_task = Arc::downgrade(&task);
+    let hook = Arc::new(OwningHook {
+        _owner: task.clone(),
+    });
+    task.attach_weak_hook::<OnTaskEnd>(&hook).await;
+    assert_eq!(Arc::strong_count(&hook), 1);
+    assert!(Arc::ptr_eq(
+        &task.get_hook::<OnTaskEnd, OwningHook>().unwrap(),
+        &hook
+    ));
+    drop(task);
+    drop(hook);
+    assert!(weak_task.upgrade().is_none());
+    assert!(ctx.get_hook::<OnTaskEnd, OwningHook>().is_none());
+}
+
+#[tokio::test]
+async fn expired_weak_hook_reveals_the_previous_live_hook() {
+    let task = task();
+    let original = Arc::new(LifetimeHook);
+    task.attach_hook::<OnTaskStart>(original.clone()).await;
+    let temporary = Arc::new(LifetimeHook);
+    task.attach_weak_hook::<OnTaskStart>(&temporary).await;
+    assert!(Arc::ptr_eq(
+        &task.get_hook::<OnTaskStart, LifetimeHook>().unwrap(),
+        &temporary
+    ));
+    drop(temporary);
+    assert!(Arc::ptr_eq(
+        &task.get_hook::<OnTaskStart, LifetimeHook>().unwrap(),
+        &original
+    ));
+    task.detach_hook::<OnTaskStart, LifetimeHook>().await;
+    assert!(task.get_hook::<OnTaskStart, LifetimeHook>().is_none());
+}
+
+#[tokio::test]
+async fn retained_context_can_detach_and_break_a_strong_cycle() {
+    let task = Arc::new(task());
+    let ctx = context(&task).await;
+    let weak = Arc::downgrade(&task);
+    task.attach_hook::<OnTaskEnd>(Arc::new(OwningHook {
+        _owner: task.clone(),
+    }))
+    .await;
+    drop(task);
+    assert!(weak.upgrade().is_some());
+
+    ctx.detach_hook::<OnTaskEnd, OwningHook>().await;
+    assert!(weak.upgrade().is_none());
 }
 
 #[tokio::test]
@@ -168,6 +268,28 @@ impl TaskHook<OnTaskStart> for BlockingHook {
         self.entered.notify_one();
         self.resume.notified().await;
     }
+}
+
+#[tokio::test]
+async fn cancelling_dispatch_releases_its_weak_listener_snapshot() {
+    let task = task();
+    let ctx = context(&task).await;
+    let entered = Arc::new(Notify::new());
+    let hook = Arc::new(BlockingHook {
+        entered: entered.clone(),
+        resume: Arc::new(Notify::new()),
+    });
+    task.attach_weak_hook::<OnTaskStart>(&hook).await;
+    let weak = Arc::downgrade(&hook);
+    let dispatch = tokio::spawn(async move { ctx.emit::<OnTaskStart>(&()).await });
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    drop(hook);
+    assert!(weak.upgrade().is_some());
+    dispatch.abort();
+    assert!(dispatch.await.unwrap_err().is_cancelled());
+    assert!(weak.upgrade().is_none());
 }
 
 struct CountingHook(Arc<AtomicUsize>);

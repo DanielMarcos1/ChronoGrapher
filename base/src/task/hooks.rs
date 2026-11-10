@@ -5,10 +5,11 @@ use crate::task::{Sealed, TaskHookLayer};
 use crate::utils::macros::{define_event, define_event_group};
 use async_trait::async_trait;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 pub mod events {
     pub use crate::task::OnTaskEnd;
@@ -45,93 +46,99 @@ pub(crate) static TASKHOOK_REGISTRY: LazyLock<TaskHookContainer> =
 */
 
 #[derive(Default)]
-pub(crate) enum TaskHookInstances {
+enum HookStack<E: TaskHookEvent> {
     #[default]
     Empty,
-    Single(Arc<dyn ErasedTaskHook>),
-    Multiple(Vec<Arc<dyn ErasedTaskHook>>),
+    Single(Arc<RegisteredHook<E>>),
+    Multiple(Vec<Arc<RegisteredHook<E>>>),
 }
 
-impl TaskHookInstances {
+impl<E: TaskHookEvent> HookStack<E> {
     #[inline(always)]
-    fn push(&mut self, hook: Arc<dyn ErasedTaskHook>) {
+    fn push(&mut self, hook: Arc<RegisteredHook<E>>) {
         match self {
-            TaskHookInstances::Empty => *self = TaskHookInstances::Single(hook),
-            TaskHookInstances::Single(prev_hook) => {
-                *self = TaskHookInstances::Multiple(vec![prev_hook.clone(), hook])
+            HookStack::Empty => *self = HookStack::Single(hook),
+            HookStack::Single(prev_hook) => {
+                *self = HookStack::Multiple(vec![prev_hook.clone(), hook])
             }
 
-            TaskHookInstances::Multiple(hooks) => {
+            HookStack::Multiple(hooks) => {
+                if hooks.len() == hooks.capacity() {
+                    hooks.retain(|hook| hook.listener.strong_count() != 0);
+                }
                 hooks.push(hook);
             }
         }
     }
 
     #[inline(always)]
-    fn get(&self) -> Option<Arc<dyn ErasedTaskHook>> {
+    fn find<T>(&self, project: impl Fn(&RegisteredHook<E>) -> Option<T>) -> Option<T> {
         match self {
             Self::Empty => None,
-            Self::Single(hook) => Some(hook.clone()),
-            Self::Multiple(hooks) => hooks.last().cloned(),
+            Self::Single(hook) => project(hook),
+            Self::Multiple(hooks) => hooks.iter().rev().find_map(|hook| project(hook)),
         }
     }
 
-    #[inline(always)]
-    fn pop(&mut self) -> Option<Arc<dyn ErasedTaskHook>> {
-        match std::mem::take(self) {
-            TaskHookInstances::Empty => None,
-            TaskHookInstances::Single(instance) => Some(instance),
+    fn listener(&self) -> Option<Arc<dyn TaskHook<E>>> {
+        self.find(|hook| hook.listener.upgrade())
+    }
 
-            TaskHookInstances::Multiple(mut instances) => {
-                let val = unsafe { instances.pop().unwrap_unchecked() };
-                if instances.len() == 1 {
-                    *self =
-                        TaskHookInstances::Single(unsafe { instances.pop().unwrap_unchecked() });
-                } else {
-                    *self = TaskHookInstances::Multiple(instances);
-                }
-                Some(val)
+    #[inline(always)]
+    fn pop(&mut self) -> Option<Arc<RegisteredHook<E>>> {
+        match std::mem::take(self) {
+            HookStack::Empty => None,
+            HookStack::Single(instance) => Some(instance),
+
+            HookStack::Multiple(mut instances) => {
+                let value = instances.pop();
+                *self = match instances.len() {
+                    0 => Self::Empty,
+                    1 => Self::Single(instances.remove(0)),
+                    _ => Self::Multiple(instances),
+                };
+                value
             }
         }
     }
 }
 
 #[derive(Default)]
-pub(crate) enum TaskHooksPromotion {
+enum EventHooks<E: TaskHookEvent> {
     #[default]
     Empty,
-    Single(TypeId, TaskHookInstances),
-    Double((TypeId, TaskHookInstances), (TypeId, TaskHookInstances)),
+    Single(TypeId, HookStack<E>),
+    Double((TypeId, HookStack<E>), (TypeId, HookStack<E>)),
     Triplet(
-        (TypeId, TaskHookInstances),
-        (TypeId, TaskHookInstances),
-        (TypeId, TaskHookInstances),
+        (TypeId, HookStack<E>),
+        (TypeId, HookStack<E>),
+        (TypeId, HookStack<E>),
     ),
-    Multiple(HashMap<TypeId, TaskHookInstances>),
+    Multiple(HashMap<TypeId, HookStack<E>>),
 }
 
-impl TaskHooksPromotion {
+impl<E: TaskHookEvent> EventHooks<E> {
     #[inline(always)]
-    fn promote(&mut self, hook_id: TypeId, hook: Arc<dyn ErasedTaskHook>) {
+    fn promote(&mut self, hook_id: TypeId, hook: Arc<RegisteredHook<E>>) {
         match self {
-            TaskHooksPromotion::Empty => {
-                *self = TaskHooksPromotion::Single(hook_id, TaskHookInstances::Single(hook));
+            EventHooks::Empty => {
+                *self = EventHooks::Single(hook_id, HookStack::Single(hook));
             }
 
-            TaskHooksPromotion::Single(prev_id, prev_hook) => {
+            EventHooks::Single(prev_id, prev_hook) => {
                 if prev_id == &hook_id {
                     prev_hook.push(hook);
                     return;
                 }
                 let prev_instances = std::mem::take(prev_hook);
 
-                *self = TaskHooksPromotion::Double(
+                *self = EventHooks::Double(
                     (*prev_id, prev_instances),
-                    (hook_id, TaskHookInstances::Single(hook)),
+                    (hook_id, HookStack::Single(hook)),
                 );
             }
 
-            TaskHooksPromotion::Double((id1, hooks1), (id2, hooks2)) => {
+            EventHooks::Double((id1, hooks1), (id2, hooks2)) => {
                 if id1 == &hook_id {
                     hooks1.push(hook);
                     return;
@@ -143,14 +150,14 @@ impl TaskHooksPromotion {
                 let prev_instances1 = std::mem::take(hooks1);
                 let prev_instances2 = std::mem::take(hooks2);
 
-                *self = TaskHooksPromotion::Triplet(
+                *self = EventHooks::Triplet(
                     (*id1, prev_instances1),
                     (*id2, prev_instances2),
-                    (hook_id, TaskHookInstances::Single(hook)),
+                    (hook_id, HookStack::Single(hook)),
                 );
             }
 
-            TaskHooksPromotion::Triplet((id1, hooks1), (id2, hooks2), (id3, hooks3)) => {
+            EventHooks::Triplet((id1, hooks1), (id2, hooks2), (id3, hooks3)) => {
                 if id1 == &hook_id {
                     hooks1.push(hook);
                     return;
@@ -170,49 +177,45 @@ impl TaskHooksPromotion {
                 map.insert(*id1, prev_instances1);
                 map.insert(*id2, prev_instances2);
                 map.insert(*id3, prev_instances3);
-                map.insert(hook_id, TaskHookInstances::Single(hook));
-                *self = TaskHooksPromotion::Multiple(map);
+                map.insert(hook_id, HookStack::Single(hook));
+                *self = EventHooks::Multiple(map);
             }
 
-            TaskHooksPromotion::Multiple(map) => {
+            EventHooks::Multiple(map) => {
                 map.entry(hook_id)
-                    .or_insert_with(TaskHookInstances::default)
+                    .or_insert_with(HookStack::default)
                     .push(hook);
             }
         }
     }
 
     #[inline(always)]
-    fn fetch(&self, hook_id: &TypeId) -> Option<Arc<dyn ErasedTaskHook>> {
+    fn fetch(&self, hook_id: &TypeId) -> Option<&HookStack<E>> {
         match self {
-            TaskHooksPromotion::Single(id, instances) if *id == *hook_id => {
-                return instances.get();
+            EventHooks::Single(id, instances) if *id == *hook_id => {
+                return Some(instances);
             }
-            TaskHooksPromotion::Double((id1, instances1), (id2, instances2)) => {
+            EventHooks::Double((id1, instances1), (id2, instances2)) => {
                 if *id1 == *hook_id {
-                    return instances1.get();
+                    return Some(instances1);
                 }
                 if *id2 == *hook_id {
-                    return instances2.get();
+                    return Some(instances2);
                 }
             }
-            TaskHooksPromotion::Triplet(
-                (id1, instances1),
-                (id2, instances2),
-                (id3, instances3),
-            ) => {
+            EventHooks::Triplet((id1, instances1), (id2, instances2), (id3, instances3)) => {
                 if *id1 == *hook_id {
-                    return instances1.get();
+                    return Some(instances1);
                 }
                 if *id2 == *hook_id {
-                    return instances2.get();
+                    return Some(instances2);
                 }
                 if *id3 == *hook_id {
-                    return instances3.get();
+                    return Some(instances3);
                 }
             }
-            TaskHooksPromotion::Multiple(vals) => {
-                return vals.get(hook_id)?.get();
+            EventHooks::Multiple(vals) => {
+                return vals.get(hook_id);
             }
 
             _ => {}
@@ -222,7 +225,7 @@ impl TaskHooksPromotion {
     }
 
     #[inline(always)]
-    fn remove(&mut self, hook_id: TypeId) -> Option<Arc<dyn ErasedTaskHook>> {
+    fn remove(&mut self, hook_id: TypeId) -> Option<Arc<RegisteredHook<E>>> {
         match self {
             Self::Single(id, instances) if *id == hook_id => instances.pop(),
             Self::Double((id1, first), (id2, second)) => {
@@ -245,41 +248,63 @@ impl TaskHooksPromotion {
                     None
                 }
             }
-            Self::Multiple(map) => map.get_mut(&hook_id)?.pop(),
+            Self::Multiple(map) => {
+                let stack = map.get_mut(&hook_id)?;
+                let removed = stack.pop();
+                if matches!(stack, HookStack::Empty) {
+                    map.remove(&hook_id);
+                }
+                removed
+            }
             _ => None,
         }
     }
 
-    fn snapshot(&self) -> Vec<Arc<dyn ErasedTaskHook>> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Single(_, stack) => matches!(stack, HookStack::Empty),
+            Self::Double((_, first), (_, second)) => {
+                matches!((first, second), (HookStack::Empty, HookStack::Empty))
+            }
+            Self::Triplet((_, first), (_, second), (_, third)) => matches!(
+                (first, second, third),
+                (HookStack::Empty, HookStack::Empty, HookStack::Empty)
+            ),
+            Self::Multiple(map) => map.is_empty(),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Arc<dyn TaskHook<E>>> {
         match self {
             Self::Empty => Vec::new(),
-            Self::Single(_, hook) => hook.get().into_iter().collect(),
-            Self::Double((_, first), (_, second)) => {
-                [first.get(), second.get()].into_iter().flatten().collect()
-            }
+            Self::Single(_, hook) => hook.listener().into_iter().collect(),
+            Self::Double((_, first), (_, second)) => [first.listener(), second.listener()]
+                .into_iter()
+                .flatten()
+                .collect(),
             Self::Triplet((_, first), (_, second), (_, third)) => {
-                [first.get(), second.get(), third.get()]
+                [first.listener(), second.listener(), third.listener()]
                     .into_iter()
                     .flatten()
                     .collect()
             }
-            Self::Multiple(map) => map.values().filter_map(TaskHookInstances::get).collect(),
+            Self::Multiple(map) => map.values().filter_map(HookStack::listener).collect(),
         }
     }
 }
 
-type TaskEventHooks = DashMap<TypeId, TaskHooksPromotion>;
+// Erase the collection, not the payload. Each bucket stores hooks for exactly one event type.
+type TaskEventHooks = DashMap<TypeId, Box<dyn Any + Send + Sync>>;
 
-pub(crate) struct TaskHookContainer(pub DashMap<usize, Arc<TaskEventHooks>>);
+pub(crate) struct TaskHookContainer(DashMap<usize, OnceLock<Arc<TaskEventHooks>>>);
 
 // This guard moves with Task::into_erased, so type erasure never unregisters a live task.
 pub(crate) struct TaskHookOwner(usize);
 
 impl TaskHookOwner {
     pub(crate) fn new(instance_id: usize) -> Self {
-        TASKHOOK_REGISTRY
-            .0
-            .insert(instance_id, Arc::new(DashMap::new()));
+        TASKHOOK_REGISTRY.0.insert(instance_id, OnceLock::new());
         Self(instance_id)
     }
 }
@@ -294,7 +319,7 @@ impl Drop for TaskHookOwner {
 
 impl TaskHookContainer {
     fn events(&self, instance_id: usize) -> Option<Arc<TaskEventHooks>> {
-        self.0.get(&instance_id).map(|entry| entry.value().clone())
+        self.0.get(&instance_id)?.get().cloned()
     }
 
     pub async fn attach<E: TaskHookEvent>(
@@ -302,15 +327,30 @@ impl TaskHookContainer {
         ctx: &TaskHookContext,
         hook: Arc<impl TaskHook<E>>,
     ) {
-        let Some(events) = self.events(ctx.0) else {
+        self.register::<E>(ctx, &hook, true).await;
+    }
+
+    async fn register<E: TaskHookEvent>(
+        &self,
+        ctx: &TaskHookContext,
+        hook: &Arc<impl TaskHook<E>>,
+        retain: bool,
+    ) {
+        let Some(events) = self
+            .0
+            .get(&ctx.0)
+            .map(|entry| entry.get_or_init(|| Arc::new(DashMap::new())).clone())
+        else {
             return;
         };
         let hook_id = hook.as_ref().type_id();
-        let erased_hook = Arc::new(ErasedTaskHookWrapper::<E>::new(hook.clone()));
+        let registered = Arc::new(RegisteredHook::<E>::new(hook, retain));
         events
             .entry(TypeId::of::<E>())
-            .or_insert(TaskHooksPromotion::Empty)
-            .promote(hook_id, erased_hook);
+            .or_insert_with(|| Box::new(EventHooks::<E>::Empty))
+            .downcast_mut::<EventHooks<E>>()
+            .expect("event type must match its registry key")
+            .promote(hook_id, registered);
         drop(events);
 
         self.emit::<OnHookAttach<E>>(ctx, &(hook.as_ref() as &dyn TaskHook<E>))
@@ -319,35 +359,13 @@ impl TaskHookContainer {
 
     pub fn get<E: TaskHookEvent, T: TaskHook<E>>(&self, instance_id: usize) -> Option<Arc<T>> {
         let events = self.events(instance_id)?;
-        let hook = events.get(&TypeId::of::<E>())?.fetch(&TypeId::of::<T>())?;
-        hook.as_any().downcast::<T>().ok()
-    }
-
-    pub(super) fn get_or_insert<E: TaskHookEvent, T: TaskHook<E> + Default>(
-        &self,
-        ctx: &TaskHookContext,
-    ) -> Arc<T> {
-        let events = self
-            .events(ctx.0)
-            .expect("borrowed task must be registered");
-        {
-            let mut category = events
-                .entry(TypeId::of::<E>())
-                .or_insert(TaskHooksPromotion::Empty);
-            let type_id = TypeId::of::<T>();
-            if let Some(existing) = category.fetch(&type_id) {
-                return existing
-                    .as_any()
-                    .downcast::<T>()
-                    .expect("hook type must match");
-            }
-            let hook = Arc::new(T::default());
-            category.promote(
-                type_id,
-                Arc::new(ErasedTaskHookWrapper::<E>::new(hook.clone())),
-            );
-            hook
-        }
+        let category = events.get(&TypeId::of::<E>())?;
+        let concrete = category
+            .downcast_ref::<EventHooks<E>>()?
+            .fetch(&TypeId::of::<T>())?
+            .find(|hook| hook.concrete.upgrade())?;
+        drop(category);
+        concrete.downcast::<T>().ok()
     }
 
     pub async fn detach<E: TaskHookEvent, T: TaskHook<E>>(&self, ctx: &TaskHookContext) {
@@ -355,17 +373,29 @@ impl TaskHookContainer {
             return;
         };
         let hook = {
-            let Some(mut category) = events.get_mut(&TypeId::of::<E>()) else {
+            let Entry::Occupied(mut category) = events.entry(TypeId::of::<E>()) else {
                 return;
             };
-            category.remove(TypeId::of::<T>())
+            let Some(hooks) = category.get_mut().downcast_mut::<EventHooks<E>>() else {
+                return;
+            };
+            let mut removed = None;
+            while let Some(hook) = hooks.remove(TypeId::of::<T>()) {
+                if let Some(concrete) = hook.concrete.upgrade() {
+                    removed = Some((hook, concrete));
+                    break;
+                }
+            }
+            if hooks.is_empty() {
+                category.remove();
+            }
+            removed
         };
         drop(events);
-        let Some(hook) = hook else {
+        let Some((hook, concrete)) = hook else {
             return;
         };
-        let typed = hook
-            .as_any()
+        let typed = concrete
             .downcast::<T>()
             .expect("registered hook type must match");
         drop(hook);
@@ -379,12 +409,16 @@ impl TaskHookContainer {
         };
         let hooks = events
             .get(&TypeId::of::<E>())
-            .map(|entry| entry.snapshot())
+            .and_then(|entry| {
+                entry
+                    .downcast_ref::<EventHooks<E>>()
+                    .map(EventHooks::snapshot)
+            })
             .unwrap_or_default();
         drop(events);
-        // A snapshot owns its wrappers until dispatch completes, even if the task or hook is removed.
+        // The snapshot owns the live listeners until dispatch completes.
         for hook in hooks {
-            hook.on_emit(ctx, &payload).await;
+            hook.on_event(ctx, payload).await;
         }
     }
 }
@@ -405,6 +439,9 @@ impl TaskHookEvent for () {
 }
 
 #[async_trait]
+/// A listener can be registered with strong or weak ownership.
+/// For a strongly registered listener, use a `Weak` reference back to an `Arc<Task<_>>`
+/// to avoid a cycle that prevents cleanup.
 pub trait TaskHook<E: TaskHookEvent>: Send + Sync + 'static {
     async fn on_event(&self, _ctx: &TaskHookContext, _payload: &E::Payload<'_>) {}
 }
@@ -414,42 +451,20 @@ pub trait NonObserverTaskHook: Send + Sync + 'static {}
 #[async_trait]
 impl<T: NonObserverTaskHook> TaskHook<()> for T {}
 
-#[derive(Clone)]
-struct ErasedTaskHookWrapper<E: TaskHookEvent> {
-    hook: Arc<dyn TaskHook<E>>,
-    concrete: Arc<dyn Any + Send + Sync>,
-    _marker: PhantomData<E>,
+struct RegisteredHook<E: TaskHookEvent> {
+    listener: Weak<dyn TaskHook<E>>,
+    concrete: Weak<dyn Any + Send + Sync>,
+    _owner: Option<Arc<dyn TaskHook<E>>>,
 }
 
-impl<E: TaskHookEvent> ErasedTaskHookWrapper<E> {
-    pub fn new<T: TaskHook<E>>(hook: Arc<T>) -> Self {
+impl<E: TaskHookEvent> RegisteredHook<E> {
+    fn new<T: TaskHook<E>>(hook: &Arc<T>, retain: bool) -> Self {
+        let weak = Arc::downgrade(hook);
         Self {
-            hook: hook.clone(),
-            concrete: hook,
-            _marker: PhantomData,
+            listener: weak.clone(),
+            concrete: weak,
+            _owner: retain.then(|| hook.clone() as Arc<dyn TaskHook<E>>),
         }
-    }
-}
-
-#[async_trait]
-pub(crate) trait ErasedTaskHook: Send + Sync {
-    async fn on_emit<'a>(&self, ctx: &TaskHookContext, payload: &'a (dyn Send + Sync));
-    fn as_any(&self) -> Arc<dyn Any + Send + Sync>;
-}
-
-#[async_trait]
-impl<E: TaskHookEvent + 'static> ErasedTaskHook for ErasedTaskHookWrapper<E> {
-    async fn on_emit<'a>(&self, ctx: &TaskHookContext, payload: &'a (dyn Send + Sync)) {
-        let payload = unsafe {
-            &*(payload as *const (dyn Send + Sync) as *const &<E as TaskHookEvent>::Payload<'a>)
-        };
-
-        self.hook.on_event(ctx, payload).await;
-    }
-
-    fn as_any(&self) -> Arc<dyn Any + Send + Sync> {
-        // Return the original concrete hook, not the wrapper
-        self.concrete.clone()
     }
 }
 
@@ -504,6 +519,12 @@ impl TaskHookContext {
         TASKHOOK_REGISTRY.attach::<E>(self, hook).await;
     }
 
+    /// Registers a listener without owning it. The caller keeps the listener alive.
+    /// Once the listener expires, dispatch and lookup fall back to the previous live listener.
+    pub async fn attach_weak_hook<E: TaskHookEvent>(&self, hook: &Arc<impl TaskHook<E>>) {
+        TASKHOOK_REGISTRY.register::<E>(self, hook, false).await;
+    }
+
     pub async fn detach_hook<E: TaskHookEvent, T: TaskHook<E>>(&self) {
         TASKHOOK_REGISTRY.detach::<E, T>(self).await;
     }
@@ -536,5 +557,32 @@ impl TaskHookLayer for TaskHookContext {
 
     fn detach<EV: TaskHookEvent, T: TaskHook<EV>>(&self) -> impl Future<Output = ()> + Send {
         self.detach_hook::<EV, T>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::{NoOperationTaskFrame, Task, TaskScheduleImmediate};
+
+    struct TestHook;
+
+    impl TaskHook<OnTaskStart> for TestHook {}
+
+    #[tokio::test]
+    async fn last_detach_releases_the_event_bucket() {
+        let task = Task::new(
+            NoOperationTaskFrame::<String>::default(),
+            TaskScheduleImmediate,
+        );
+        task.attach_hook::<OnTaskStart>(Arc::new(TestHook)).await;
+        task.attach_hook::<OnTaskStart>(Arc::new(TestHook)).await;
+        let events = TASKHOOK_REGISTRY.events(task.instance_id).unwrap();
+        task.detach_hook::<OnTaskStart, TestHook>().await;
+        assert!(events.contains_key(&TypeId::of::<OnTaskStart>()));
+        task.detach_hook::<OnTaskStart, TestHook>().await;
+        assert!(!events.contains_key(&TypeId::of::<OnTaskStart>()));
+        task.attach_hook::<OnTaskStart>(Arc::new(TestHook)).await;
+        assert!(task.get_hook::<OnTaskStart, TestHook>().is_some());
     }
 }

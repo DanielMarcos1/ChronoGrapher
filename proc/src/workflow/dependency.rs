@@ -59,6 +59,12 @@ macro_rules! task_run_metric {
             if let syn::Expr::Lit(literal) = $assign_expr.right.as_ref()
                 && let syn::Lit::Int(value) = &literal.lit
             {
+                if value.base10_parse::<std::num::NonZeroU16>().is_err() {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "Dependency run count must be between 1 and 65535",
+                    ));
+                }
                 return Ok(TaskRunMetric::$name(value.clone()));
             };
 
@@ -284,15 +290,12 @@ impl Parse for UnresolveBehavior {
                     ));
                 };
 
-                if expr_path.path.segments.len() != 1 {
-                    return Err(input.error(
-                        "Expected \"custom\" as a simple identifier but got something instead",
-                    ));
+                if !expr_path.path.is_ident("custom") || call.args.len() != 1 {
+                    return Err(syn::Error::new_spanned(call, "Expected custom(policy)"));
                 }
 
-                let mut argument_parser = ArgumentParser::new(input);
-                let value = argument_parser.parse_required("value")?;
-                Ok(Self::Custom(value))
+                let policy = call.args.into_iter().next().expect("checked one argument");
+                Ok(Self::Custom(Box::new(policy)))
             }
 
             syn::Expr::Path(expr_path) => {
@@ -353,5 +356,39 @@ impl WorkflowTransform for DependencyArguments {
 
     fn get_type(&self, toks: TokenStream) -> TokenStream {
         quote! { ::chronographer::task::frames::dependencyframe::DependencyTaskFrame::<#toks> }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DependencyArguments;
+
+    #[test]
+    fn task_run_counts_are_nonzero_u16() {
+        for input in ["Task(any = 0)", "Task(failures = 65536)"] {
+            let Err(error) = syn::parse_str::<DependencyArguments>(input) else {
+                panic!("accepted invalid run count");
+            };
+            assert_eq!(
+                error.to_string(),
+                "Dependency run count must be between 1 and 65535"
+            );
+        }
+        assert!(syn::parse_str::<DependencyArguments>("Task(successes = 65535)").is_ok());
+    }
+
+    #[test]
+    fn custom_unresolve_requires_exactly_one_policy() {
+        for input in [
+            "Task(any = 1), unresolve = custom()",
+            "Task(any = 1), unresolve = other(policy)",
+            "Task(any = 1), unresolve = custom(a, b)",
+        ] {
+            assert!(syn::parse_str::<DependencyArguments>(input).is_err());
+        }
+        assert!(
+            syn::parse_str::<DependencyArguments>("Task(any = 1), unresolve = custom(policy)")
+                .is_ok()
+        );
     }
 }

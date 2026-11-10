@@ -1,7 +1,40 @@
 use crate::task::utils::CountingTaskFrame;
 use chronographer::prelude::FrameDependency;
-use chronographer::task::{Task, TaskScheduleImmediate};
+use chronographer::task::{
+    OnTaskEnd, Task, TaskHook, TaskHookContext, TaskHookEvent, TaskScheduleImmediate,
+};
 use std::num::NonZeroU16;
+use std::sync::Arc;
+
+struct PendingEndHook;
+
+#[async_trait::async_trait]
+impl TaskHook<OnTaskEnd> for PendingEndHook {
+    async fn on_event(
+        &self,
+        _ctx: &TaskHookContext,
+        _payload: &<OnTaskEnd as TaskHookEvent>::Payload<'_>,
+    ) {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[tokio::test]
+async fn dependencies_count_real_runs_before_end_hooks_finish() {
+    let task = Task::new(CountingTaskFrame::default(), TaskScheduleImmediate);
+    let dep = FrameDependency::successful_runs(&task, NonZeroU16::MIN).await;
+    let task = task.into_erased();
+
+    task.emit_hook_event::<OnTaskEnd>(&None).await;
+    assert!(!dep.is_resolved().await);
+
+    task.attach_hook::<OnTaskEnd>(Arc::new(PendingEndHook))
+        .await;
+    let mut run = std::pin::pin!(task.run());
+    let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(run.as_mut(), &mut ctx).is_pending());
+    assert!(dep.is_resolved().await);
+}
 
 #[tokio::test]
 async fn test_basic_dependency() {
