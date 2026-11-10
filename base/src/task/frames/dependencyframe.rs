@@ -269,7 +269,7 @@ define_event!(
 /// }
 ///
 /// #[task(schedule = every!(4s))]
-/// #[workflow(dependency(MyTask1))]
+/// #[workflow(dependency(MyTask1(any = 1)))]
 /// async fn MyTask2(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
 ///     todo!()
 /// }
@@ -401,12 +401,15 @@ define_event!(
 ///
 /// # #[derive(Debug)]
 /// # enum MyErrors {}
+/// # impl std::fmt::Display for MyErrors {
+/// #     fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match *self {} }
+/// # }
 ///
 /// #[task(schedule = every!(4s))]
 /// #[workflow(
 ///     dependency(
 ///         // You can do more complex than just returning always false
-///         flag(MY_FLAG) || dynamic(|| false)
+///         dynamic(|| async { MY_FLAG.load(std::sync::atomic::Ordering::Relaxed) }) || dynamic(|| async { false })
 ///     )
 /// )]
 /// async fn MyTask1(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
@@ -431,11 +434,11 @@ define_event!(
 /// #     }
 /// # }
 /// #
-/// # #[task(schedule = every!(4s))]
-/// # async fn MyTask1(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
+/// # #[taskframe]
+/// # async fn MyTask1TaskFrame(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
 /// #     todo!()
 /// # }
-/// let flag_dep = FrameDependency::external(|| MY_FLAG.load(Ordering::Relaxed));
+/// let flag_dep = FrameDependency::external(|| async { MY_FLAG.load(Ordering::Relaxed) });
 /// let dynamic_dep = FrameDependency::external(|| std::future::ready(false));
 ///
 /// let workflow = DependencyTaskFrame::builder()
@@ -446,119 +449,39 @@ define_event!(
 ///
 /// ---
 ///
-/// Finally, we can customize what happens when the dependencies aren't resolved. For example:
+/// To fail a workflow when a dependency is unresolved, use the `fail` policy:
 /// ```rust
 /// use chronographer::prelude::*;
 ///
-/// # #[derive(Debug)]
-/// # enum MyErrors {}
-/// #
-/// # use std::fmt::{Display, Formatter, Result as FmtResult};
-/// # impl Display for MyErrors {
-/// #     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-/// #         todo!()
-/// #     }
-/// # }
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask1")]
-/// # async fn MyTask1(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-/// #
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask2")]
-/// # async fn MyTask2(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-/// #
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask4")]
-/// # async fn MyTask4(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-/// #
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask5")]
-/// # async fn MyTask5(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-///
-/// #[task(schedule = every!(4s))]
-/// #[workflow(
-///     dependency(
-///         !MyTask5 && (MyTask1 || MyTask2 ^ MyTask4),
-///         fail
-///         // or
-///         // custom(|_| Err(MyErrors::ServerError))
-///     )
-/// )]
-/// async fn MyTask3(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-///     todo!()
+/// #[task(schedule = every!(1s), task_name_override = "Prerequisite")]
+/// async fn PrerequisiteFrame(_ctx: &TaskFrameContext) -> Result<(), String> {
+///     Ok(())
 /// }
+///
+/// #[taskframe]
+/// #[workflow(dependency(Prerequisite(any = 1), unresolve = fail))]
+/// async fn DependentFrame(_ctx: &TaskFrameContext) -> Result<(), String> {
+///     Ok(())
+/// }
+///
+/// let _ = DependentFrame::workflow();
 /// ```
-/// Now instead of just skipping this workflow part with success, it errors out.
-/// And of course you can customize it via `custom(...)` as in the comment.
 ///
-/// The same example in Base API:
+/// The same policy is available in the Base API:
 /// ```rust
 /// use chronographer::prelude::*;
-/// use std::marker::PhantomData;
+/// use chronographer::task::DependencyUnresolveFail;
 ///
-/// # #[derive(Debug)]
-/// # enum MyErrors {
-/// #    ServerError
-/// # }
-/// #
-/// # use std::fmt::{Display, Formatter, Result as FmtResult};
-/// #
-/// # impl Display for MyErrors {
-/// #     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-/// #         todo!()
-/// #     }
-/// # }
-/// #
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask1")]
-/// # async fn MyTask1(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-/// #
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask2")]
-/// # async fn MyTask2(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-/// #
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask3")]
-/// # async fn MyTask3(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-/// #
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask4")]
-/// # async fn MyTask4(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-/// #
-/// # #[task(schedule = every!(4s), task_name_override = "MyTask5")]
-/// # async fn MyTask5(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
-/// #     todo!()
-/// # }
-///
-/// pub struct DependencyUnresolveCustom<T: TaskError>(PhantomData<T>);
-/// impl<T: DefaultDependencyError> DependencyUnresolve<T> for DependencyUnresolveCustom<T> {
-///     fn execute(&self) -> Result<(), T> {
-///         Err(MyErrors::ServerError)
-///     }
+/// #[taskframe]
+/// async fn DependentFrame(_ctx: &TaskFrameContext) -> Result<(), String> {
+///     Ok(())
 /// }
 ///
-/// # async fn main() {
-/// let workflow = DependencyTaskFrame::builder()
-///     .frame(MyTask3)
-///     .dependency(
-///         !FrameDependency::runs(MyTask5::instance(), 1).await
-///             & (FrameDependency::runs(MyTask1::instance(), 1).await
-///             | FrameDependency::runs(MyTask2::instance(), 1).await
-///             ^ FrameDependency::runs(MyTask4::instance(), 1).await)
-///     )
+/// let _ = DependencyTaskFrame::builder()
+///     .frame(DependentFrame)
+///     .dependency(FrameDependency::external(|| async { false }))
 ///     .unresolve(DependencyUnresolveFail::default())
-///     // or
-///     // .unresolve(DependencyUnresolveCustom(PhantomData))
 ///     .build();
-/// # }
 /// ```
 ///
 /// # See Also

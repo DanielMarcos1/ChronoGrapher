@@ -12,7 +12,6 @@ pub enum TaskRunMetric {
     // ConsecutiveSuccesses(syn::LitInt),
     // ConsecutiveFailures(syn::LitInt),
     Any(syn::LitInt),
-    Custom(Box<syn::Expr>),
 }
 
 pub enum AtomicDependency {
@@ -25,30 +24,20 @@ pub enum AtomicDependency {
     Dynamic(Box<syn::ExprClosure>),
 }
 
-macro_rules! translate_task_run_metric {
-    ($run_metric: expr, $ident: ident, $method_name: ident) => {
-        if let TaskRunMetric::$ident(val) = &$run_metric {
-            return (
-                quote! { $method_name },
-                quote! { std::num::NonZeroU16::new(#val).unwrap() },
-            );
-        }
-    };
-}
-
-fn get_task_metric_vals(value: &TaskRunMetric) -> (TokenStream2, TokenStream2) {
-    translate_task_run_metric!(value, Failure, failed_runs);
-    translate_task_run_metric!(value, Success, successful_runs);
-    translate_task_run_metric!(value, Any, runs);
-    unreachable!()
-}
-
 impl ToTokens for AtomicDependency {
     fn to_tokens(&self, tokens: &mut TokenStream2) {
         let expanded = match self {
             AtomicDependency::Task { dependency, value } => {
-                let (expanded_method_name, expanded_value) = get_task_metric_vals(value);
-                quote! { chronographer::task::dependency::FrameDependency::#expanded_method_name(#dependency, #expanded_value).await }
+                let (count, filter) = match value {
+                    TaskRunMetric::Any(count) => (count, quote! { None }),
+                    TaskRunMetric::Success(count) => (count, quote! { Some(true) }),
+                    TaskRunMetric::Failure(count) => (count, quote! { Some(false) }),
+                };
+                quote! {
+                    ::chronographer::task::dependency::FrameDependency::count_runs(
+                        #dependency::instance(), ::std::num::NonZeroU16::new(#count).unwrap(), #filter
+                    )
+                }
             }
 
             AtomicDependency::Function(func) => {
@@ -56,7 +45,7 @@ impl ToTokens for AtomicDependency {
             }
 
             AtomicDependency::Dynamic(closure) => {
-                quote! { #closure }
+                quote! { ::chronographer::task::dependency::FrameDependency::external(#closure) }
             }
         };
 
@@ -84,13 +73,10 @@ macro_rules! task_run_metric {
 fn get_run_metric(ident: &syn::Ident, assign_expr: &syn::ExprAssign) -> syn::Result<TaskRunMetric> {
     task_run_metric!(ident, assign_expr, "any", Any);
     task_run_metric!(ident, assign_expr, "success", Success);
+    task_run_metric!(ident, assign_expr, "successes", Success);
     task_run_metric!(ident, assign_expr, "failures", Failure);
     // task_run_metric!(ident, assign_expr, "consecutive_failures", ConsecutiveFailures);
     // task_run_metric!(ident, assign_expr, "consecutive_successes", ConsecutiveSuccesses);
-    if ident.to_string().as_str() == "custom" {
-        return Ok(TaskRunMetric::Custom(assign_expr.right.clone()));
-    }
-
     Err(syn::Error::new_spanned(
         ident,
         "Expected either \"any\", \"successes\", \"failures\",  but got something else",
@@ -205,10 +191,10 @@ impl ToTokens for Dependency {
     fn to_tokens(&self, tokens: &mut TokenStream2) {
         let expanded = match self {
             Dependency::Atomic(dep) => return dep.to_tokens(tokens),
-            Dependency::Or(dep1, dep2) => quote! { #dep1 | #dep2 },
-            Dependency::And(dep1, dep2) => quote! { #dep1 & #dep2 },
-            Dependency::Xor(dep1, dep2) => quote! { (#dep1 & !#dep2) | (!#dep1 & #dep2) },
-            Dependency::Not(dep) => quote! { !#dep },
+            Dependency::Or(dep1, dep2) => quote! { (#dep1 | #dep2) },
+            Dependency::And(dep1, dep2) => quote! { (#dep1 & #dep2) },
+            Dependency::Xor(dep1, dep2) => quote! { (#dep1 ^ #dep2) },
+            Dependency::Not(dep) => quote! { (!#dep) },
         };
 
         tokens.append_all(expanded);

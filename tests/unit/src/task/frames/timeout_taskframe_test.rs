@@ -8,8 +8,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-// TODO: Fix the errors in the unit unit regarding the timeouts
-
 const TIGHT_DURATION: Duration = Duration::from_millis(50);
 const LARGE_DURATION: Duration = Duration::from_secs(1);
 
@@ -36,7 +34,7 @@ async fn task_finishing_before_timeout_returns_ok() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn task_finishing_after_timeout_returns_error() {
     let frame = TimeoutTaskFrame::builder()
         .frame(DelayTaskFrame::new(
@@ -79,7 +77,7 @@ async fn task_returning_error_before_timeout_returns_error() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn zero_duration_timeout_returns_error() {
     let frame = TimeoutTaskFrame::builder()
         .frame(DelayTaskFrame::new(

@@ -176,7 +176,7 @@ impl DefaultTimeoutError for eyre::Error {
 /// use chronographer::prelude::*;
 ///
 /// #[taskframe]
-/// #[workflow(timeout(5s, on_timeout = "My Own Error".to_string()))]
+/// #[workflow(timeout(5s, on_timeout = format!("My Own Error")))]
 /// async fn MyTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     Ok(())
 /// }

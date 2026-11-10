@@ -31,7 +31,7 @@ impl WorkflowTransform for ConditionArguments {
 
         quote! {
             ::chronographer::task::frames::conditionframe::ConditionalTaskFrame::builder()
-                .predicate(#predicate)
+                .predicate(#predicate as fn() -> bool)
                 .frame(#toks)
                 #secondary
                 .build()
@@ -43,7 +43,7 @@ impl WorkflowTransform for ConditionArguments {
             .as_ref()
             .map(|secondary| {
                 let output = secondary.to_token_type();
-                quote! { #output }
+                quote! { ::chronographer::task::frames::conditionframe::ConditionalTaskFrame<#toks, #output> }
             })
             .unwrap_or_else(|| {
                 quote! {

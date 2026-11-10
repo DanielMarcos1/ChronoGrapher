@@ -191,13 +191,13 @@ pub type TripleFallback<T1, T2, T3, T4> =
 ///
 /// #[taskframe]
 /// #[workflow(
-///     fallback(MyFallbackTaskFrame1::single(), MyFallbackTaskFrame2::workflow())
+///     fallback(MyFallbackTaskFrame1::workflow(), MyFallbackTaskFrame2::workflow())
 /// )]
 /// async fn MyTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     Ok(())
 /// }
 ///
-/// # let inner: DoubleFallback<MyTaskFrame, RetriableTaskFrame<MyFallbackTaskFrame1>, MyFallbackTaskFrame2> = workflow;
+/// # let inner: FallbackTaskFrame<FallbackTaskFrame<MyTaskFrame, RetriableTaskFrame<MyFallbackTaskFrame1>>, TimeoutTaskFrame<MyFallbackTaskFrame2>> = MyTaskFrame::workflow();
 /// ```
 ///
 /// The same version in the base API requires slightly more boilerplate, involving the creations of nested

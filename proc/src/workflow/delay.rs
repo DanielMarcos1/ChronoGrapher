@@ -19,7 +19,7 @@ impl WorkflowTransform for DelayArguments {
         let value = &self.0;
 
         let method_name = match &value {
-            ValueSource::Function(_) => quote! { new_with },
+            ValueSource::Function(_) | ValueSource::Closure(_) => quote! { new_with },
             _ => quote! { new },
         };
 

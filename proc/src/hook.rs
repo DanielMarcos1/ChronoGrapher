@@ -175,7 +175,8 @@ fn extract_arguments(
 
 fn push_defaults(
     item_defaults_enabled: bool,
-    fn_name: &syn::Ident,
+    event_name: &TokenStream2,
+    anonymous: bool,
     item_defaults: Punctuated<HookItemDefaultField, Comma>,
     defaults: &mut Vec<TokenStream2>,
     event_expanded: &TokenStream2,
@@ -247,11 +248,11 @@ fn push_defaults(
         }
     }
 
-    if item_defaults_enabled && fn_name != "__anonymous__" {
+    if item_defaults_enabled && !anonymous {
         defaults.extend(item_defaults.iter().map(|def| {
             let args = &def.0;
             quote! {
-                #fn_name < #args >
+                #event_name < #args >
             }
         }));
     } else {
@@ -370,8 +371,9 @@ pub fn hook(attrs: TokenStream, item: TokenStream) -> TokenStream {
             Err(e) => return e.to_compile_error().into(),
         }
 
-        if fn_name.to_string().as_str() != "__anonymous__" {
-            let existed = !recorded_events.insert(fn_name.clone().to_string());
+        let anonymous = fn_name == "__anonymous__";
+        if !anonymous {
+            let existed = !recorded_events.insert(fn_name_expanded.to_string());
             if existed {
                 return syn::Error::new_spanned(
                     input,
@@ -382,7 +384,7 @@ pub fn hook(attrs: TokenStream, item: TokenStream) -> TokenStream {
             }
         } else {
             let next = fn_generics.type_params().next();
-            if next.is_some() || next.filter(|x| x.colon_token.is_none()).is_some() {
+            if next.is_none_or(|param| param.colon_token.is_none()) {
                 return syn::Error::new_spanned(input, "__anonymous__ is a reserved name and cannot be used with narrow-based event generics")
                     .into_compile_error()
                     .into();
@@ -447,7 +449,7 @@ pub fn hook(attrs: TokenStream, item: TokenStream) -> TokenStream {
                 .chain(parent_generics.params.iter()),
         );
 
-        let mut event_expanded: TokenStream2 = quote! { #fn_name };
+        let mut event_expanded = fn_name_expanded.clone();
 
         if !fn_generics.params.is_empty() {
             let param_names = fn_generics
@@ -460,7 +462,7 @@ pub fn hook(attrs: TokenStream, item: TokenStream) -> TokenStream {
                 })
                 .collect::<Punctuated<_, Comma>>();
 
-            event_expanded = if fn_name.to_string().as_str() != "__anonymous__" {
+            event_expanded = if !anonymous {
                 quote! { #event_expanded < #param_names > }
             } else {
                 quote! { #param_names }
@@ -470,7 +472,8 @@ pub fn hook(attrs: TokenStream, item: TokenStream) -> TokenStream {
         if item_defaults_enabled || !encountered_default {
             match push_defaults(
                 item_defaults_enabled,
-                fn_name,
+                &fn_name_expanded,
+                anonymous,
                 item_defaults,
                 &mut defaults,
                 &event_expanded,

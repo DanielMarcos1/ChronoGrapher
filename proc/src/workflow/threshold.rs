@@ -121,7 +121,7 @@ impl WorkflowTransform for ThresholdArguments {
         let expanded_count_logic = self
             .count_behavior
             .as_ref()
-            .map(|x| quote! { .count_behaviour(#x) });
+            .map(|x| quote! { .count_behaviour(Box::new(#x)) });
 
         quote! {
             ::chronographer::task::frames::thresholdframe::ThresholdTaskFrame::builder()

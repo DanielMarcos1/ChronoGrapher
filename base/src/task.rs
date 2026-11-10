@@ -26,6 +26,7 @@ pub struct Task<T1> {
     frame: T1,
     schedule: Box<dyn TaskSchedule>,
     instance_id: usize,
+    hook_owner: TaskHookOwner,
 }
 
 impl<T1> Task<T1> {
@@ -78,10 +79,12 @@ impl<E: TaskError> ErasedTask<E> {
 
 impl<T1: TaskFrame<Args = ()>> Task<T1> {
     pub fn new(frame: T1, schedule: impl TaskSchedule) -> Self {
+        let instance_id = INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             frame,
             schedule: Box::new(schedule),
-            instance_id: INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            instance_id,
+            hook_owner: TaskHookOwner::new(instance_id),
         }
     }
 
@@ -94,6 +97,7 @@ impl<T1: TaskFrame<Args = ()>> Task<T1> {
             frame: Box::new(self.frame),
             schedule: self.schedule,
             instance_id: self.instance_id,
+            hook_owner: self.hook_owner,
         }
     }
 }

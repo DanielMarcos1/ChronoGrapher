@@ -43,9 +43,8 @@ pub enum RetryDelay {
     },
 
     Exponential {
-        start: Box<syn::Expr>,
         factor: Box<syn::Expr>,
-        clamp: Option<Box<syn::Expr>>,
+        clamp: Option<ValueSource<TimeLiteral>>,
     },
 
     Jitter {
@@ -59,11 +58,11 @@ impl ToTokens for RetryDelay {
     fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
         let expanded = match self {
             RetryDelay::Constant(value) => {
-                quote! { Box::new(chronographer::task::frames::retryframe::ConstantBackoffStrategy::new(#value)) }
+                quote! { chronographer::task::frames::retryframe::ConstantBackoffStrategy::new(#value) }
             }
 
             RetryDelay::Immediate => {
-                quote! { Box::new(chronographer::task::frames::retryframe::ConstantBackoffStrategy::new(std::time::Duration::ZERO)) }
+                quote! { chronographer::task::frames::retryframe::ConstantBackoffStrategy::new(std::time::Duration::ZERO) }
             }
 
             RetryDelay::Custom(value) => quote! { #value },
@@ -76,28 +75,22 @@ impl ToTokens for RetryDelay {
                 let expanded_clamp = clamp.as_ref().map(|x| quote! {.clamp(#x)});
                 let expanded_start = start.as_ref().map(|x| quote! {.start(#x)});
 
-                quote! { Box::new(chronographer::task::frames::retryframe::LinearBackoffStrategy::builder()
+                quote! { chronographer::task::frames::retryframe::LinearBackoffStrategy::builder()
                     .factor(#factor)
                     #expanded_start
                     #expanded_clamp
                     .build()
-                ) }
+                }
             }
 
-            RetryDelay::Exponential {
-                start,
-                factor,
-                clamp,
-            } => {
-                let expanded_clamp = clamp.as_ref().map(|x| quote! {.clamp(#x)});
-
-                quote! { Box::new(chronographer::task::frames::retryframe::ExponentialBackoffStrategy::builder()
-                    .factor(#factor)
-                    .start(#start)
-                    #expanded_clamp
-                    .build()
-                ) }
-            }
+            RetryDelay::Exponential { factor, clamp } => match clamp {
+                Some(clamp) => {
+                    quote! { chronographer::task::frames::retryframe::ExponentialBackoffStrategy::new_with(#factor, #clamp) }
+                }
+                None => {
+                    quote! { chronographer::task::frames::retryframe::ExponentialBackoffStrategy::new(#factor) }
+                }
+            },
             RetryDelay::Jitter {
                 jitter_type,
                 delay,
@@ -105,17 +98,17 @@ impl ToTokens for RetryDelay {
             } => {
                 let expanded_method = match jitter_type {
                     JitterType::Full => quote! {
-                        chronographer::task::frames::retryframe::JitterBackoffStrategy::new_full(#delay, #factor)
+                        chronographer::task::frames::retryframe::JitterBackoffStrategy::full(#delay, #factor)
                     },
                     JitterType::Equal => quote! {
-                        chronographer::task::frames::retryframe::JitterBackoffStrategy::new_equal(#delay, #factor)
+                        chronographer::task::frames::retryframe::JitterBackoffStrategy::equal(#delay, #factor)
                     },
                     JitterType::Decorrelated(max) => quote! {
-                        chronographer::prelude::new_decorrelated(#delay, #factor, #max)
+                        chronographer::task::frames::retryframe::JitterBackoffStrategy::decorrelated(#delay, #factor, #max)
                     },
                 };
 
-                quote! { Box::new(#expanded_method) }
+                expanded_method
             }
         };
 
@@ -149,23 +142,21 @@ impl Parse for RetryDelay {
                 }
 
                 "exponential" => {
-                    let start: syn::Expr = content.parse()?;
-                    content.parse::<Token![,]>()?;
-                    let factor: syn::Expr = content.parse()?;
-                    Ok(Self::Exponential {
-                        start: Box::new(start),
-                        factor: Box::new(factor),
-                        clamp: None,
-                    })
+                    let mut arguments = ArgumentParser::new(&content);
+                    let factor = arguments.parse_required("factor")?;
+                    let clamp = arguments.parse_optional("clamp")?;
+                    Ok(Self::Exponential { factor, clamp })
                 }
 
                 "jitter" => {
                     let jitter_type: JitterType = content.parse()?;
                     content.parse::<Token![,]>()?;
-                    let delay = Box::new(content.parse()?);
+                    let delay = Box::new(content.parse::<RetryDelay>()?);
                     content.parse::<Token![,]>()?;
-                    let factor = content.parse()?;
-                    content.parse::<Token![,]>()?;
+                    let factor = Box::new(content.parse::<syn::Expr>()?);
+                    if content.peek(Token![,]) {
+                        content.parse::<Token![,]>()?;
+                    }
                     Ok(Self::Jitter {
                         jitter_type,
                         factor,
@@ -319,14 +310,14 @@ impl WorkflowTransform for RetryArguments {
                 } else {
                     quote!()
                 };
-                quote! { .when(|err| {
-                    #whitelist matches!(err, Some(#(#pats)|*))
-                }) }
+                quote! { .filter((|err| #whitelist matches!(err, #(#pats)|*)) as fn(&_) -> bool) }
             }
 
-            InnerRetryErrorFilter::Function(func) => quote! { .when(#func) },
-            InnerRetryErrorFilter::Closure(closure) => quote! { .when(#closure) },
-            InnerRetryErrorFilter::Macro(macr) => quote! { .when(#macr) },
+            InnerRetryErrorFilter::Function(func) => quote! { .filter(#func as fn(&_) -> bool) },
+            InnerRetryErrorFilter::Closure(closure) => {
+                quote! { .filter((#closure) as fn(&_) -> bool) }
+            }
+            InnerRetryErrorFilter::Macro(macr) => quote! { .filter(#macr) },
         });
 
         quote! {

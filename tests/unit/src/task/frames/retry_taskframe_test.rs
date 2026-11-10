@@ -161,7 +161,10 @@ async fn retry_when_filter_stops_retry() {
         .run()
         .await;
 
-    assert!(result.is_ok(), "when=false stops retry and swallows error");
+    assert!(
+        result.is_err(),
+        "when=false stops retry and propagates the error"
+    );
     assert_eq!(
         counter.load(Ordering::SeqCst),
         1,
@@ -238,10 +241,7 @@ async fn retry_when_filter_inspects_error_value_stops_on_match() {
         .run()
         .await;
 
-    assert!(
-        result.is_ok(),
-        "filter returning false should swallow error and return Ok"
-    );
+    assert_eq!(result, Err("stop".to_string()));
     assert_eq!(
         counter.load(Ordering::SeqCst),
         2,
@@ -267,10 +267,7 @@ async fn retry_when_filter_retries_past_matching_errors() {
         .run()
         .await;
 
-    assert!(
-        result.is_ok(),
-        "filter should allow retries until non-retriable error"
-    );
+    assert_eq!(result, Err("stop".to_string()));
     assert_eq!(counter.load(Ordering::SeqCst), 4);
 }
 

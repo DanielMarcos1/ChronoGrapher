@@ -1,26 +1,29 @@
-use crate::task::{OnTaskEnd, Task, TaskFrame, TaskHook, TaskHookContext, TaskHookEvent};
+use crate::task::{
+    OnTaskEnd, TASKHOOK_REGISTRY, Task, TaskFrame, TaskHook, TaskHookContext, TaskHookEvent,
+};
 use async_trait::async_trait;
 use std::num::NonZeroU16;
-use std::ops::{BitAnd, BitOr, Not};
+use std::ops::{BitAnd, BitOr, BitXor, Not};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 type ExternalFn = Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 enum DependencyInner {
-    Flag(Arc<AtomicBool>),
+    RunCountdown(Arc<AtomicU16>),
     External(ExternalFn),
     LogicalAnd(Box<DependencyInner>, Box<DependencyInner>),
     LogicalOr(Box<DependencyInner>, Box<DependencyInner>),
+    LogicalXor(Box<DependencyInner>, Box<DependencyInner>),
     LogicalNot(Box<DependencyInner>),
 }
 
 impl DependencyInner {
     fn is_resolved(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         match self {
-            DependencyInner::Flag(flag) => {
-                Box::pin(std::future::ready(flag.load(Ordering::Relaxed)))
+            DependencyInner::RunCountdown(countdown) => {
+                Box::pin(std::future::ready(countdown.load(Ordering::Relaxed) == 0))
             }
             DependencyInner::External(func) => func(),
             DependencyInner::LogicalAnd(dep1, dep2) => {
@@ -28,6 +31,9 @@ impl DependencyInner {
             }
             DependencyInner::LogicalOr(dep1, dep2) => {
                 Box::pin(async move { dep1.is_resolved().await || dep2.is_resolved().await })
+            }
+            DependencyInner::LogicalXor(left, right) => {
+                Box::pin(async move { left.is_resolved().await ^ right.is_resolved().await })
             }
             DependencyInner::LogicalNot(dep1) => Box::pin(async move { !dep1.is_resolved().await }),
         }
@@ -39,72 +45,67 @@ pub struct FrameDependency {
     disabled: AtomicBool,
 }
 
-macro_rules! impl_monitor_based_dependency {
-    (($flag: ident, $countdown: ident, $payload: ident, $task: expr, $value: expr) -> $body: block) => {{
-        struct DependencyTaskMonitor(Arc<AtomicBool>, AtomicU16);
+type RunSubscription = (Weak<AtomicU16>, Option<bool>);
 
-        #[async_trait]
-        impl TaskHook<OnTaskEnd> for DependencyTaskMonitor {
-            async fn on_event(
-                &self,
-                _ctx: &TaskHookContext,
-                payload: &<OnTaskEnd as TaskHookEvent>::Payload<'_>,
-            ) {
-                let $payload = payload;
-                let $flag = &self.0;
-                let $countdown = &self.1;
-                $body
+#[derive(Default)]
+struct DependencyTaskMonitor(Mutex<Vec<RunSubscription>>);
+
+#[async_trait]
+impl TaskHook<OnTaskEnd> for DependencyTaskMonitor {
+    async fn on_event(
+        &self,
+        _ctx: &TaskHookContext,
+        payload: &<OnTaskEnd as TaskHookEvent>::Payload<'_>,
+    ) {
+        self.0.lock().unwrap().retain(|(countdown, kind)| {
+            let Some(countdown) = countdown.upgrade() else {
+                return false;
+            };
+            if kind.is_none_or(|success| success == payload.is_none()) {
+                // The list lock serializes updates. Resolved dependencies are removed below.
+                countdown.fetch_sub(1, Ordering::Relaxed);
             }
-        }
-
-        let flag = Arc::new(AtomicBool::new(false));
-        let monitor = DependencyTaskMonitor(flag.clone(), AtomicU16::new($value.get()));
-        $task.attach_hook(Arc::new(monitor)).await;
-
-        FrameDependency {
-            inner: DependencyInner::Flag(flag),
-            disabled: AtomicBool::new(false),
-        }
-    }};
+            countdown.load(Ordering::Relaxed) != 0
+        });
+    }
 }
 
 impl FrameDependency {
+    // Used by synchronous workflow macro constructors.
+    #[doc(hidden)]
+    pub fn count_runs(
+        task: &Task<impl TaskFrame>,
+        value: NonZeroU16,
+        matches_outcome: Option<bool>,
+    ) -> Self {
+        // Hooks of the same type are stacked, so use one monitor for every dependency on this task.
+        let monitor = TASKHOOK_REGISTRY
+            .get_or_insert::<OnTaskEnd, DependencyTaskMonitor>(&TaskHookContext(task.instance_id));
+        let countdown = Arc::new(AtomicU16::new(value.get()));
+        monitor
+            .0
+            .lock()
+            .unwrap()
+            .push((Arc::downgrade(&countdown), matches_outcome));
+        Self {
+            inner: DependencyInner::RunCountdown(countdown),
+            disabled: AtomicBool::new(false),
+        }
+    }
+
     pub async fn runs(task: &Task<impl TaskFrame>, value: NonZeroU16) -> FrameDependency {
-        impl_monitor_based_dependency!((flag, countdown, _payload, task, value) -> {
-            let res = countdown.fetch_sub(1, Ordering::Relaxed) - 1;
-            if res == 0 {
-                flag.store(true, Ordering::Relaxed);
-            }
-        })
+        Self::count_runs(task, value, None)
     }
 
     pub async fn successful_runs(
         task: &Task<impl TaskFrame>,
         value: NonZeroU16,
     ) -> FrameDependency {
-        impl_monitor_based_dependency!((flag, countdown, payload, task, value) -> {
-            if payload.is_some() {
-                return;
-            }
-
-            let res = countdown.fetch_sub(1, Ordering::Relaxed) - 1;
-            if res == 0 {
-                flag.store(true, Ordering::Relaxed);
-            }
-        })
+        Self::count_runs(task, value, Some(true))
     }
 
     pub async fn failed_runs(task: &Task<impl TaskFrame>, value: NonZeroU16) -> FrameDependency {
-        impl_monitor_based_dependency!((flag, countdown, payload, task, value) -> {
-            if payload.is_none() {
-                return;
-            }
-
-            let res = countdown.fetch_sub(1, Ordering::Relaxed) - 1;
-            if res == 0 {
-                flag.store(true, Ordering::Relaxed);
-            }
-        })
+        Self::count_runs(task, value, Some(false))
     }
 
     pub fn external<F: Future<Output = bool> + Send>(
@@ -161,6 +162,17 @@ impl BitOr for FrameDependency {
     fn bitor(self, rhs: Self) -> Self::Output {
         FrameDependency {
             inner: DependencyInner::LogicalOr(Box::new(self.inner), Box::new(rhs.inner)),
+            disabled: AtomicBool::new(false),
+        }
+    }
+}
+
+impl BitXor for FrameDependency {
+    type Output = FrameDependency;
+
+    fn bitxor(self, rhs: Self) -> Self::Output {
+        FrameDependency {
+            inner: DependencyInner::LogicalXor(Box::new(self.inner), Box::new(rhs.inner)),
             disabled: AtomicBool::new(false),
         }
     }

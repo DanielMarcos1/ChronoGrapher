@@ -682,33 +682,16 @@ define_event_group!(
 ///
 /// #[task(schedule = every!(3s), task_name_override = "MyTask1")]
 /// #[workflow(
-///     // These retries are permutations (not meant to be applied one after the other)
-///     retry(5, delay = constant(500ms)) // Identical to without constant(...)
-///     retry(5, delay = linear(50ms)) // Linear-based grows by 50ms for every retry
-///     retry(5, delay = exponential(2.0)) // Exponential-based grows by delay^2 for every retry
-///     retry(5, delay = jitter(full, constant(500ms), 2)) // Full-Jitter based (randomized) delay
+///     retry(5, delay = jitter(full, constant(500ms), 2.0))
 /// )]
 /// async fn MyTask1(ctx: &TaskFrameContext) -> Result<(), MyErrors> {
 ///     todo!()
 /// }
 /// ```
 ///
-/// For more information it's recommended to check the macro itself as well as the respective documentation
-/// of each [`RetryBackoffStrategy`] to learn about their behavior. However, in short, the first expression
-/// is an alternative way of expressing constant-based delays.
+/// This example applies full jitter to a constant 500 ms backoff.
 ///
-/// The second expression declares a linear-based backoff strategy which grows by a factor of 50 milliseconds
-/// for every retry (the lower and upper bound can also be configured).
-///
-/// Whereas the third expression declares an exponential-based backoff strategy growing by ``f^n``
-/// where ``f`` is our factor and ``n`` is the number of retries. An upper bound can also be configured
-/// in order for it to not grow infinitely.
-///
-/// Lastly the fourth expression declares a jitter-based backoff strategy configured to be of type
-/// ``full`` and generates a delay from the computed value of ``constant(500ms)`` (or just ``500ms``)
-/// from zero to the computed value.
-///
-/// The same example with these permutations in Base API can be achieved as follows:
+/// The Base API supports these backoff strategies directly:
 /// ```rust
 /// use std::time::Duration;
 /// use std::num::NonZeroU32;

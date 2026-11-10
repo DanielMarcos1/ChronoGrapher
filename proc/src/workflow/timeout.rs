@@ -85,12 +85,19 @@ impl Parse for TimeoutArguments {
 impl WorkflowTransform for TimeoutArguments {
     fn transform(&self, toks: TokenStream2) -> TokenStream2 {
         let duration = &self.duration;
-        let on_timeout = self.on_timeout.as_ref().map(|x| quote! { .on_timeout(#x) });
+        let duration_method = match duration {
+            ValueSource::Function(_) | ValueSource::Closure(_) => quote! { with_duration },
+            _ => quote! { duration },
+        };
+        let on_timeout = self
+            .on_timeout
+            .as_ref()
+            .map(|x| quote! { .with_timeout(#x) });
 
         quote! {
             ::chronographer::task::frames::timeoutframe::TimeoutTaskFrame::builder()
                 .frame(#toks)
-                .duration(#duration)
+                .#duration_method(#duration)
                 #on_timeout
                 .build()
         }

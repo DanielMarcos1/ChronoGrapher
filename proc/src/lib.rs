@@ -465,19 +465,28 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// ### Examples:
 /// ```rust
 /// use chronographer::prelude::*;
+/// use std::time::Duration;
+/// #[derive(Debug)]
+/// pub enum MyError { A, B, C, D }
+/// impl std::fmt::Display for MyError {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         write!(f, "{self:?}")
+///     }
+/// }
+/// impl std::error::Error for MyError {}
 ///
 /// #[taskframe]
 /// #[workflow(
 ///     retry(5), // Retry up to 5 times immediately
 ///     retry(2, delay = 3s), // Retry up to 2 times with a delay of 3 seconds
-///     retry(7, linear(2s, 300ms)), // ... with a delay starting from 2 seconds and growing linearly
+///     retry(7, linear(Duration::from_millis(300), Duration::from_secs(2))), // ... with a delay starting from 2 seconds and growing linearly
 ///     retry(3, delay = exponential(2.0)), // ... with a delay exponentially growing by 2^n
-///     retry(11, delay = jitter(equal, 2s)), // ... with an equally jittered delay of 2 seconds
-///     retry(8, when = ["A" | "B"]), // ... with an error filter matching either values "A" or "B"
-///     retry(1, when = !["C" | "D"]), // ... with an error filter NOT matching either values "C" or "D"
-///     retry(4, 5s, ["A" | "B" | "C"]), // Retry up to 4 times with a delay of 5 seconds IF matching the errors
+///     retry(11, delay = jitter(equal, 2s, 1.0)), // ... with an equally jittered delay of 2 seconds
+///     retry(8, when = [MyError::A | MyError::B]), // ... with an error filter matching either values "A" or "B"
+///     retry(1, when = ![MyError::C | MyError::D]), // ... with an error filter NOT matching either values "C" or "D"
+///     retry(4, 5s, [MyError::A | MyError::B | MyError::C]), // Retry up to 4 times with a delay of 5 seconds IF matching the errors
 /// )]
-/// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
+/// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), MyError> {
 ///     todo!()
 /// }
 /// ```
@@ -571,7 +580,7 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// #[workflow(
 ///     delay(5s), // Delay the workflow for 5 seconds
 ///     delay(delay = 800ms), // ... for 800 milliseconds
-///     delay(Duration::from_secs(2)) // ... for 2 seconds
+///     delay(|| Duration::from_secs(2)) // ... for 2 seconds
 /// )]
 /// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     todo!()
@@ -597,11 +606,13 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// use chronographer::prelude::*;
 /// use std::time::Duration;
 ///
+/// fn two_seconds() -> Duration { Duration::from_secs(2) }
+///
 /// #[taskframe]
 /// #[workflow(
 ///     timeout(5s), // Timeout the workflow if it executes for more than 5 seconds
-///     timeout(duration = 800ms) // ... if more than 800 milliseconds
-///     timeout(Duration::from_secs(2)) // ... if more than 2 seconds
+///     timeout(duration = 800ms), // ... if more than 800 milliseconds
+///     timeout(duration = two_seconds) // ... if more than 2 seconds
 /// )]
 /// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     todo!()
@@ -649,10 +660,8 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// #[taskframe]
 /// #[workflow(
 ///     threshold(10), // Allow this workflow to run up to 10 times before skipping it when tempted
-///     threshold(5, count = successes), // ... to 5 successful times before skipping it ...
-///     threshold(3, count = failures), // ... to 3 failed times before skipping it ...
-///     threshold(2, error), // ... up to 2 times before erroring out when tempted
-///     threshold(2, error, failures), // Run up to 2 failed times before erroring out ...
+///     threshold(5, count_behavior = successes), // ... to 5 successful times before skipping it ...
+///     threshold(3, count_behavior = failures), // ... to 3 failed times before skipping it ...
 /// )]
 /// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     todo!()
@@ -713,17 +722,26 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// ```rust
 /// use chronographer::prelude::*;
 ///
+/// # async fn a() -> bool { true }
+/// # async fn b() -> bool { true }
+/// # #[task(schedule = every!(1s), task_name_override = "MyTask1")]
+/// # async fn Prerequisite1(ctx: &TaskFrameContext) -> Result<(), String> { Ok(()) }
+/// # #[task(schedule = every!(1s), task_name_override = "MyTask2")]
+/// # async fn Prerequisite2(ctx: &TaskFrameContext) -> Result<(), String> { Ok(()) }
+/// # #[task(schedule = every!(1s), task_name_override = "MyTask3")]
+/// # async fn Prerequisite3(ctx: &TaskFrameContext) -> Result<(), String> { Ok(()) }
+///
 /// #[taskframe]
 /// #[workflow(
-///     dependency(dep = A), // Run this workflow when "A" is resolved, else skip if not
-///     dependency(!A), // ... when "A" is NOT resolved ...
-///     dependency(A || B), // ... when "A" OR "B" is resolved ...
-///     dependency(A && B), // ... when "A" AND "B" is resolved ...
-///     dependency(A ^ B), // ... when "A" XOR "B" is resolved ...
+///     dependency(dep = dynamic(|| a())), // Run this workflow when "A" is resolved, else skip if not
+///     dependency(!dynamic(|| a())), // ... when "A" is NOT resolved ...
+///     dependency(dynamic(|| a()) || dynamic(|| b())), // ... when "A" OR "B" is resolved ...
+///     dependency(dynamic(|| a()) && dynamic(|| b())), // ... when "A" AND "B" is resolved ...
+///     dependency(dynamic(|| a()) ^ dynamic(|| b())), // ... when "A" XOR "B" is resolved ...
 ///     dependency(MyTask1(any = 3)), // ... when MyTask1 has run at least 3 times ...
 ///     dependency(MyTask2(success = 2)), // ... when MyTask2 has run at least 2 successful times ...
 ///     dependency(MyTask3(failures = 4)), // ... when MyTask3 has run at least 4 failed times ...
-///     dependency(A, unresolve = fail), // Run this workflow when "A" is resolved, else fail if not
+///     dependency(dynamic(|| a()), unresolve = fail), // Run this workflow when "A" is resolved, else fail if not
 /// )]
 /// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     todo!()
@@ -750,6 +768,10 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// ### Examples:
 /// ```rust
 /// use chronographer::prelude::*;
+///
+/// # fn MY_PREDICATE() -> bool { true }
+/// # #[taskframe]
+/// # pub async fn MyTaskFrame2(ctx: &TaskFrameContext) -> Result<(), String> { Ok(()) }
 ///
 /// #[taskframe]
 /// #[workflow(
@@ -822,7 +844,7 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// The bare minimal of both implementation and attachment of a TaskHook looks as follows:
 /// ```rust
 /// use chronographer::prelude::*;
-/// use chronographer_base::task::{RetryCount, RetryError};
+/// use chronographer::task::hooks::TaskHookContext;
 ///
 /// // ============== [IMPLEMENTATION PHASE (START)] ==============
 ///
@@ -843,15 +865,15 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// #[task(schedule = every!(2s))]
 /// #[hook(
 ///     // Auto-attachment
-///     auto(MyTaskHook),
+///     auto(MyTaskHook::default()),
 ///
 ///     // Manual Listening (Same code as above basically)
 ///     my_inst = MyTaskHook::default(),
-///     OnTaskStart: my_inst,
-///     OnTaskEnd: my_inst,
+///     OnTaskStart: my_inst.clone(),
+///     OnTaskEnd: my_inst.clone(),
 ///     OnRetryAttemptEnd: my_inst
 /// )]
-/// pub async fn MyCoolTaskFrame(ctx: TaskFrameContext) -> Result<(), String> {
+/// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     todo!()
 /// }
 ///
@@ -906,11 +928,13 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// implementation phase it typically looks something like:
 /// ```rust
 /// use chronographer::prelude::*;
+/// # use chronographer::task::hooks::TaskHookContext;
 /// use chronographer::task::TaskHookLayer;
 /// use async_trait::async_trait;
 /// use std::sync::Arc;
-/// use std::ops::Deref;
 ///
+/// # #[event]
+/// # struct OnMyCustomEvent(String, Vec<u8>);
 /// struct MyTaskHook;
 ///
 /// /* Input:
@@ -918,16 +942,16 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// impl MyTaskHook {
 ///    async fn OnTaskStart(&self, ctx: &TaskHookContext) { /* <...> */ }
 ///    async fn OnTaskEnd(&self, ctx: &TaskHookContext, error: Option<&dyn TaskError>) { /* <...> */ }
-///    async fn OnRetryAttemptEnd(&self, ctx: &TaskHookContext, retry: u32, error: Option<&dyn TaskError>) { /* <...> */ }
+///    async fn OnRetryAttemptEnd(&self, ctx: &TaskHookContext, retry: RetryCount, error: RetryError<'_>) { /* <...> */ }
 ///    async fn OnMyCustomEvent(&self, ctx: &TaskHookContext, param1: String, param2: Vec<u8>) { /* <...> */ }
 /// }
 /// */
 ///
 /// impl MyTaskHook {
-///     pub async fn auto_attach(hooks_layer: &impl TaskHookLayer, instance: impl Deref<Target=Arc<Self>>) {
-///         hooks_layer.attach::<OnTaskStart>(instance.clone()).await;
-///         hooks_layer.attach::<OnTaskEnd>(instance.clone()).await;
-///         hooks_layer.attach::<OnRetryAttemptEnd>(instance.clone()).await;
+///     pub async fn auto_attach(self: Arc<Self>, hooks_layer: &impl TaskHookLayer) {
+///         hooks_layer.attach::<OnTaskStart>(self.clone()).await;
+///         hooks_layer.attach::<OnTaskEnd>(self.clone()).await;
+///         hooks_layer.attach::<OnRetryAttemptEnd>(self.clone()).await;
 ///     }
 /// }
 ///
@@ -949,7 +973,7 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// #[async_trait]
 /// impl TaskHook<OnRetryAttemptEnd> for MyTaskHook {
 ///     async fn on_event(&self, ctx: &TaskHookContext, payload: &<OnRetryAttemptEnd as TaskHookEvent>::Payload<'_>) {
-///         let (retry, error): &(u32, Option<&dyn TaskError>) = payload;
+///         let (retry, error): &(RetryCount, RetryError<'_>) = payload;
 ///         /* <...> */
 ///     }
 /// }
@@ -970,13 +994,22 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// In our example we have basic names but the macro also allows to listen to generic-based events:
 /// ```rust
 /// use chronographer::prelude::*;
+/// # use chronographer::task::hooks::TaskHookContext;
 ///
 /// struct MyTaskHook;
 ///
 /// #[hook]
 /// impl MyTaskHook {
 ///    async fn OnHookAttach<OnTaskStart>(&self, ctx: &TaskHookContext, hook: &dyn TaskHook<OnTaskStart>) { /* <...> */ }
+///    #[hook(!default)]
 ///    async fn OnHookDetach<E: TaskHookEvent>(&self, ctx: &TaskHookContext, hook: &dyn TaskHook<E>) { /* <...> */ }
+/// }
+///
+/// struct LifecycleHook;
+///
+/// #[hook]
+/// impl LifecycleHook {
+///    #[hook(!default)]
 ///    async fn __anonymous__<E: TaskLifecycleEvents>(&self, ctx: &TaskHookContext) { /* <...> */ }
 /// }
 /// ```
@@ -1005,7 +1038,10 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// Rewriting our previous simple code with this mind, it transforms to:
 /// ```rust
 /// use chronographer::prelude::*;
+/// # use chronographer::task::hooks::TaskHookContext;
 ///
+/// # #[event]
+/// # struct OnMyCustomEvent(String, Vec<u8>);
 /// struct MyTaskHook;
 ///
 /// #[hook]
@@ -1017,7 +1053,7 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///    #[hook(default)]
 ///    async fn OnTaskEnd(&self, ctx: &TaskHookContext, error: Option<&dyn TaskError>) { /* <...> */ }
 ///
-///    async fn OnRetryAttemptEnd(&self, ctx: &TaskHookContext, retry: u32, error: Option<&dyn TaskError>) { /* <...> */ }
+///    async fn OnRetryAttemptEnd(&self, ctx: &TaskHookContext, retry: RetryCount, error: RetryError<'_>) { /* <...> */ }
 ///
 ///    #[hook(default)]
 ///    async fn OnMyCustomEvent(&self, ctx: &TaskHookContext, param1: String, param2: Vec<u8>) { /* <...> */ }
@@ -1029,7 +1065,10 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// the ``default`` parameter solves this elegantly via:
 /// ```rust
 /// use chronographer::prelude::*;
+/// # use chronographer::task::hooks::TaskHookContext;
 ///
+/// # #[event]
+/// # struct OnMyCustomEvent(String, Vec<u8>);
 /// struct MyTaskHook;
 ///
 /// #[hook]
@@ -1040,7 +1079,13 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///    #[hook(default = [OnMyCustomEvent, OnTaskStart, OnTaskEnd])]
 ///    async fn OnHookDetach<E: TaskHookEvent>(&self, ctx: &TaskHookContext, hook: &dyn TaskHook<E>) { /* <...> */ }
 ///
-///    #[hook(default = [OnRetryAttemptStart, OnRetryAttemptEnd])]
+/// }
+///
+/// struct LifecycleHook;
+///
+/// #[hook]
+/// impl LifecycleHook {
+///    #[hook(default = [OnTaskStart, OnTaskEnd])]
 ///    async fn __anonymous__<E: TaskLifecycleEvents>(&self, ctx: &TaskHookContext) { /* <...> */ }
 /// }
 /// ```
@@ -1057,7 +1102,10 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// which allows for better self-documenting code in some cases:
 /// ```rust
 /// use chronographer::prelude::*;
+/// # use chronographer::task::hooks::TaskHookContext;
 ///
+/// # #[event]
+/// # struct OnMyCustomEvent(String, Vec<u8>);
 /// struct MyTaskHook;
 ///
 /// #[hook]
@@ -1066,10 +1114,10 @@ pub fn workflow(attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///    #[hook(listen = OnTaskStart)]
 ///    async fn initialization_phase(&self, ctx: &TaskHookContext) { /* <...> */ }
 ///
-///    #[hook(default, listen = OnTaskEnd)]
+///    #[hook(listen = OnTaskEnd, default)]
 ///    async fn shutdown_phase(&self, ctx: &TaskHookContext, error: Option<&dyn TaskError>) { /* <...> */ }
 ///
-///    async fn OnRetryAttemptEnd(&self, ctx: &TaskHookContext, retry: u32, error: Option<&dyn TaskError>) { /* <...> */ }
+///    async fn OnRetryAttemptEnd(&self, ctx: &TaskHookContext, retry: RetryCount, error: RetryError<'_>) { /* <...> */ }
 ///
 ///    #[hook(default)]
 ///    async fn OnMyCustomEvent(&self, ctx: &TaskHookContext, param1: String, param2: Vec<u8>) { /* <...> */ }
@@ -1109,12 +1157,12 @@ pub fn hook(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// ground up.
 ///
 /// The bare minimal interface is essentially:
-/// ```rust
+/// ```no_run
 /// use chronographer::prelude::*;
 ///
 /// #[chronographer::main]
 /// async fn main(scheduler: DefaultLiveScheduler<String>) {
-///     todo!()
+///     let _ = scheduler;
 /// }
 /// ```
 ///
@@ -1331,7 +1379,7 @@ pub fn cron(input: TokenStream) -> TokenStream {
 ///
 /// // Named-field styled (must be explicitly inlined)
 /// #[event]
-/// pub struct MyMessageEvent {
+/// pub struct MyNamedMessageEvent {
 ///     pub code: u8,
 ///     pub message: String
 /// }
@@ -1393,7 +1441,7 @@ pub fn cron(input: TokenStream) -> TokenStream {
 /// pub struct MyMessageEvent<T: Send + Sync + 'static>(u8, String, T);
 ///
 /// #[event]
-/// pub struct MyMessageEvent<T: Send + Sync + 'static> {
+/// pub struct MyNamedMessageEvent<T: Send + Sync + 'static> {
 ///     pub code: u8,
 ///     pub message: String,
 ///     pub shape: T
@@ -1410,7 +1458,7 @@ pub fn cron(input: TokenStream) -> TokenStream {
 /// pub struct MyMessageEvent<'a>(u8, &'a str);
 ///
 /// #[event]
-/// pub struct MyMessageEvent<'a> {
+/// pub struct MyNamedMessageEvent<'a> {
 ///     pub code: u8,
 ///     pub message: &'a str
 /// }

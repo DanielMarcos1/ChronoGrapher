@@ -157,7 +157,7 @@ define_event_group!(
 /// use std::time::Duration;
 ///
 /// #[taskframe]
-/// #[workflow(delay(|x| Duration::from_secs(2)))]
+/// #[workflow(delay(|| Duration::from_secs(2)))]
 /// async fn MyTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     Ok(())
 /// }

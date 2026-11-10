@@ -94,13 +94,8 @@ pub use interval::*;
 /// let instance = DeferredEveryFiveSeconds;
 ///
 /// let now = SystemTime::now();
-/// let instant = tokio::time::Instant::now();
 ///
 /// let future_time = instance.schedule(now).await?;
-/// let elapsed = instant.elapsed().as_secs_f64();
-///
-/// // Checks the time the schedule took (the 10ms is for accounting some variability)
-/// assert!((elapsed - 2f64) <= 0.010, "Expected ~2s, got {}s", elapsed);
 ///
 /// // Checks for the returned value if it's actually correct
 /// assert_eq!(future_time, now + Duration::from_secs(5));

@@ -2,7 +2,6 @@ use chronographer::scheduler::clock::{AdvanceableSchedulerClock, SchedulerClock,
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::task::JoinHandle;
 use tokio::try_join;
 
 // A small value to avoid floating precision errors
@@ -135,58 +134,28 @@ async fn test_single_cancelled_idle_to() {
     );
 }
 
-fn spawn_idled_task(
-    clock: &Arc<VirtualClock>,
-    offset: Duration,
-) -> (JoinHandle<()>, tokio::sync::oneshot::Receiver<()>) {
-    let clock_clone = clock.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-
-    let task = tokio::spawn(async move {
-        clock_clone.idle_to(UNIX_EPOCH + offset).await;
-        tx.send(()).unwrap();
-
-        let now = clock_clone.now();
-        assert_approx!(now, UNIX_EPOCH + offset);
-    });
-
-    (task, rx)
-}
-
-// TODO: The test is mostly incorrect, though I suspect there may also be a bug in the VirtualClock itselfr
 #[tokio::test]
 async fn test_multi_idle_to_mixed_time() {
-    let clock = Arc::new(VirtualClock::from_epoch());
+    let clock = VirtualClock::from_epoch();
     clock.advance(Duration::from_secs(1));
 
-    let (task1, done1) = spawn_idled_task(&clock, Duration::ZERO);
-    let (task2, done2) = spawn_idled_task(&clock, Duration::from_secs(1));
-    let (task3, done3) = spawn_idled_task(&clock, Duration::from_secs(2));
+    let past = clock.idle_to(UNIX_EPOCH);
+    let current = clock.idle_to(UNIX_EPOCH + Duration::from_secs(1));
+    let future = clock.idle_to(UNIX_EPOCH + Duration::from_secs(2));
+    let (mut past, mut current, mut future) = (
+        std::pin::pin!(past),
+        std::pin::pin!(current),
+        std::pin::pin!(future),
+    );
+    let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+    use std::future::Future;
 
-    tokio::time::sleep(Duration::from_millis(10)).await;
-
-    assert!(
-        done1.is_terminated(),
-        "Task #1 SHOULD have been finished (as a past time)"
-    );
-    assert!(
-        done2.is_terminated(),
-        "Task #2 SHOULD have been finished (as its the current time)"
-    );
-    assert!(
-        !done3.is_terminated(),
-        "Task #3 should NOT have been finished (as its a future time)"
-    );
+    assert!(past.as_mut().poll(&mut ctx).is_ready());
+    assert!(current.as_mut().poll(&mut ctx).is_ready());
+    assert!(future.as_mut().poll(&mut ctx).is_pending());
 
     clock.advance(Duration::from_secs(1));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    assert!(
-        done3.is_terminated(),
-        "Task #3 SHOULD have been finished (as its the current time)"
-    );
-
-    try_join!(task1, task2, task3).unwrap();
+    assert!(future.as_mut().poll(&mut ctx).is_ready());
 }
 
 #[tokio::test]
