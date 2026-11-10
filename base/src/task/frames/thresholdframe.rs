@@ -1,8 +1,9 @@
 use crate::errors::TaskError;
 use crate::task::{RestrictTaskFrameContext, TaskFrame, TaskFrameContext};
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Notify;
 use typed_builder::TypedBuilder;
 
 #[async_trait]
@@ -59,7 +60,8 @@ pub struct ThresholdFrameConfig<T: TaskFrame> {
 
     #[builder(default = Box::new(ThresholdSuccessReachBehaviour))]
     reach_behaviour: Box<dyn ThresholdReachBehaviour<T::Error>>,
-    threshold: NonZeroUsize,
+    #[builder(setter(strip_option(fallback = threshold_option)))]
+    threshold: Option<NonZeroUsize>,
 }
 
 impl<T: TaskFrame> From<ThresholdFrameConfig<T>> for ThresholdTaskFrame<T> {
@@ -68,8 +70,9 @@ impl<T: TaskFrame> From<ThresholdFrameConfig<T>> for ThresholdTaskFrame<T> {
             frame: config.frame,
             threshold_logic: config.count_behaviour,
             threshold_reach_behaviour: config.reach_behaviour,
-            threshold: config.threshold,
-            count: AtomicUsize::new(0),
+            threshold: config.threshold.map_or(0, NonZeroUsize::get),
+            state: Mutex::new(ThresholdState::default()),
+            changed: Notify::new(),
         }
     }
 }
@@ -78,13 +81,60 @@ pub struct ThresholdTaskFrame<T: TaskFrame> {
     frame: T,
     threshold_logic: Box<dyn ThresholdLogic<T::Error>>,
     threshold_reach_behaviour: Box<dyn ThresholdReachBehaviour<T::Error>>,
-    threshold: NonZeroUsize,
-    count: AtomicUsize,
+    threshold: usize,
+    state: Mutex<ThresholdState>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct ThresholdState {
+    completed: usize,
+    in_flight: usize,
+}
+
+struct ThresholdReservation<'a> {
+    state: &'a Mutex<ThresholdState>,
+    changed: &'a Notify,
+    counts: bool,
+}
+
+impl Drop for ThresholdReservation<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.state.lock();
+            state.in_flight -= 1;
+            state.completed += usize::from(self.counts);
+        }
+        self.changed.notify_waiters();
+    }
 }
 
 impl<T: TaskFrame> ThresholdTaskFrame<T> {
     pub fn builder() -> ThresholdFrameConfigBuilder<T> {
         ThresholdFrameConfig::builder()
+    }
+
+    async fn reserve(&self) -> Option<ThresholdReservation<'_>> {
+        let limit = self.threshold;
+        loop {
+            let changed = self.changed.notified();
+            {
+                let mut state = self.state.lock();
+                if state.completed == limit {
+                    return None;
+                }
+                // An unfinished run may still count. Reserve its place until we know.
+                if state.in_flight < limit - state.completed {
+                    state.in_flight += 1;
+                    return Some(ThresholdReservation {
+                        state: &self.state,
+                        changed: &self.changed,
+                        counts: false,
+                    });
+                }
+            }
+            changed.await;
+        }
     }
 }
 
@@ -94,30 +144,15 @@ impl<T: TaskFrame> TaskFrame for ThresholdTaskFrame<T> {
     type Workflow = Self;
 
     async fn execute(&self, ctx: &TaskFrameContext, args: &Self::Args) -> Result<(), Self::Error> {
-        let mut total = self.count.load(Ordering::Relaxed);
-        if total == self.threshold.get() {
+        let Some(mut reservation) = self.reserve().await else {
             return self.threshold_reach_behaviour.results(&ctx.0).await;
-        }
+        };
 
         let res = self.frame.execute(ctx, args).await;
-        if self
+        reservation.counts = self
             .threshold_logic
             .counts(res.as_ref().err(), &ctx.0)
-            .await
-        {
-            self.count.fetch_add(1, Ordering::SeqCst);
-            total += 1;
-            // TODO: Feel free to remove the below stmt when the warning will be removed
-            // TODO: (unused_assignments) or that allows are allowed in inner blocks
-            let _ = total;
-        }
-
-        /* TODO: Find a way to track if this is the root TaskFrame
-        if total == self.threshold.get() && ctx.depth == 0 {
-            ctx.instruct_block();
-        }
-         */
-
+            .await;
         res
     }
 }

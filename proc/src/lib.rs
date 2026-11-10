@@ -622,7 +622,7 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// ## Threshold Workflow Primitive
 /// ```ignore
-/// threshold(max = INT | MACRO | IDENT, when_reach? = THRESHOLD_REACH, count? = THRESHOLD_COUNT)
+/// threshold(max = INT | MACRO | IDENT, reach_behavior? = THRESHOLD_REACH, count_behavior? = THRESHOLD_COUNT)
 /// ```
 ///
 /// The threshold workflow primitive behaves identically to [`ThresholdTaskFrame`](chronographer::prelude::ThresholdTaskFrame),
@@ -631,22 +631,20 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// do something custom.
 ///
 /// ### Arguments
-/// - ``max`` The upper bound of times to run a workflow. Unlike other arguments, this one is required to
-///   be specified, additionally it can be any source of an integer as long as it can be converted internally
-///   to a ``NonZeroUsize``.
+/// - ``max`` The upper bound of times to run a workflow. Provide a positive integer literal
+///   or an expression of type `usize` via a macro or identifier. If the value evaluates to zero,
+///   the workflow immediately applies its reach behavior without running the frame.
 ///
-/// - ``when_reach`` A configuration for the threshold on how to react when the upper threshold limit
+/// - ``reach_behavior`` A configuration for the threshold on how to react when the upper threshold limit
 ///   has been reached and the workflow is tempted to run again, the value has to implements the
-///   [`ThresholdLogic`](chronographer::task::frames::thresholdframe::ThresholdLogic). Its fully optional
+///   [`ThresholdReachBehaviour`](chronographer::task::frames::thresholdframe::ThresholdReachBehaviour). It is optional
 ///   to specify and by default it skips it with success. The syntax is as follows:
 ///   1. ``skip`` Used by default, skips the workflow fully as success
-///   2. ``error`` Error out with a special-defined error from ChronoGrapher
-///   3. ``custom(EXPR)`` A custom-based reach behavior with its own internal algorithm to determine
-///      the corresponding behavior.
+///   2. ``custom(EXPR)`` Supplies a boxed policy that can return the workflow's own error type.
 ///
-/// - ``count`` A configuration for the threshold on how to count each run towards the threshold
+/// - ``count_behavior`` A configuration for the threshold on how to count each run towards the threshold
 ///   based on criteria, the value has to implements the
-///   [`ThresholdReachBehaviour`](chronographer::task::frames::thresholdframe::ThresholdReachBehaviour).
+///   [`ThresholdLogic`](chronographer::task::frames::thresholdframe::ThresholdLogic).
 ///   Its fully optional to specify and by default it counts any kind of run towards the threshold. The
 ///   syntax is as follows:
 ///   1. ``identity``  Used by default, it counts any kind of run as valid
@@ -660,7 +658,7 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// #[taskframe]
 /// #[workflow(
-///     threshold(10), // Allow this workflow to run up to 10 times before skipping it when tempted
+///     threshold(10, reach_behavior = skip), // Allow this workflow to run up to 10 times
 ///     threshold(5, count_behavior = successes), // ... to 5 successful times before skipping it ...
 ///     threshold(3, count_behavior = failures), // ... to 3 failed times before skipping it ...
 /// )]

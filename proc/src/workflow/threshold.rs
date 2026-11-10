@@ -5,7 +5,6 @@ use syn::parse::{Parse, ParseStream};
 use syn::{LitInt, parenthesized};
 
 pub enum ThresholdReachBehavior {
-    Error,
     Skip,
     Custom(Box<syn::Expr>),
 }
@@ -13,7 +12,7 @@ pub enum ThresholdReachBehavior {
 impl Parse for ThresholdReachBehavior {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         match input.parse::<syn::Ident>()?.to_string().as_str() {
-            "error" => Ok(Self::Error),
+            "error" => Err(input.error("Use custom(...) to supply a threshold error policy")),
             "skip" => Ok(Self::Skip),
             "custom" => {
                 let content;
@@ -30,10 +29,9 @@ impl Parse for ThresholdReachBehavior {
 impl ToTokens for ThresholdReachBehavior {
     fn to_tokens(&self, tokens: &mut TokenStream2) {
         let expanded = match self {
-            ThresholdReachBehavior::Error => {
-                quote! { chronographer::task:::frames:thresholdframe::ThresholdSuccessReachBehaviour }
+            ThresholdReachBehavior::Skip => {
+                quote! { Box::new(chronographer::task::frames::thresholdframe::ThresholdSuccessReachBehaviour) }
             }
-            ThresholdReachBehavior::Skip => todo!(),
             ThresholdReachBehavior::Custom(expr) => quote! { #expr },
         };
 
@@ -99,7 +97,12 @@ pub struct ThresholdArguments {
 impl Parse for ThresholdArguments {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut argument_parser = ArgumentParser::new(input);
-        let max = argument_parser.parse_required("max")?;
+        let max: ValueSource<LitInt> = argument_parser.parse_required("max")?;
+        if let ValueSource::Lit(value) = &max
+            && value.base10_parse::<std::num::NonZeroU128>().is_err()
+        {
+            return Err(syn::Error::new_spanned(value, "Threshold must be nonzero"));
+        }
         let reach_behavior = argument_parser.parse_optional("reach_behavior")?;
         let count_behavior = argument_parser.parse_optional("count_behavior")?;
         Ok(ThresholdArguments {
@@ -118,15 +121,15 @@ impl WorkflowTransform for ThresholdArguments {
             .as_ref()
             .map(|x| quote! { .reach_behaviour(#x) });
 
-        let expanded_count_logic = self
-            .count_behavior
-            .as_ref()
-            .map(|x| quote! { .count_behaviour(Box::new(#x)) });
+        let expanded_count_logic = self.count_behavior.as_ref().map(|logic| match logic {
+            ThresholdCountBehavior::Custom(_) => quote! { .count_behaviour(#logic) },
+            _ => quote! { .count_behaviour(Box::new(#logic)) },
+        });
 
         quote! {
             ::chronographer::task::frames::thresholdframe::ThresholdTaskFrame::builder()
                 .frame(#toks)
-                .threshold(std::num::NonZeroUsize::new(#max).unwrap())
+                .threshold_option(::std::num::NonZeroUsize::new(#max))
                 #expanded_reach_behavior
                 #expanded_count_logic
                 .build()
@@ -135,5 +138,16 @@ impl WorkflowTransform for ThresholdArguments {
 
     fn get_type(&self, toks: TokenStream2) -> TokenStream2 {
         quote! { ::chronographer::task::frames::thresholdframe::ThresholdTaskFrame::<#toks> }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ThresholdArguments;
+
+    #[test]
+    fn rejects_zero_threshold_literals() {
+        assert!(syn::parse_str::<ThresholdArguments>("0").is_err());
+        assert!(syn::parse_str::<ThresholdArguments>("1").is_ok());
     }
 }
