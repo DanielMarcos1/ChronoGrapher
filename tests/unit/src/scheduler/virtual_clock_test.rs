@@ -7,6 +7,78 @@ use tokio::try_join;
 // A small value to avoid floating precision errors
 const EPSILON: Duration = Duration::from_millis(1);
 
+#[test]
+fn concurrent_relative_advances_accumulate() {
+    let clock = VirtualClock::from_epoch();
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..1_000 {
+                    clock.advance(Duration::from_millis(1));
+                }
+            });
+        }
+    });
+    assert_eq!(clock.now(), UNIX_EPOCH + Duration::from_secs(8));
+}
+
+#[test]
+fn virtual_clock_clamps_unrepresentable_time_without_wrapping() {
+    let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
+    let clock = VirtualClock::new(before_epoch);
+    assert_eq!(clock.now(), UNIX_EPOCH);
+    clock.advance(Duration::MAX);
+    let last = clock.now();
+    assert!(last > UNIX_EPOCH);
+    assert_eq!(last, VirtualClock::from_value(u64::MAX).now());
+    clock.advance(Duration::from_millis(1));
+    clock.advance_to(before_epoch);
+    assert_eq!(clock.now(), last);
+}
+
+#[test]
+fn one_advance_does_not_release_two_waiting_consumers() {
+    let clock = VirtualClock::from_epoch();
+    let mut first = std::pin::pin!(clock.tick());
+    let mut second = std::pin::pin!(clock.tick());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(first.as_mut(), &mut cx).is_pending());
+    assert!(std::future::Future::poll(second.as_mut(), &mut cx).is_pending());
+
+    clock.advance(Duration::from_millis(1));
+    assert!(std::future::Future::poll(first.as_mut(), &mut cx).is_ready());
+    assert!(std::future::Future::poll(second.as_mut(), &mut cx).is_pending());
+    clock.advance(Duration::from_millis(1));
+    assert!(std::future::Future::poll(second.as_mut(), &mut cx).is_ready());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_tick_consumers_share_each_elapsed_millisecond_once() {
+    let clock = Arc::new(VirtualClock::from_value(100));
+    let mut consumers = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let clock = clock.clone();
+        consumers.spawn(async move { clock.tick().await });
+    }
+
+    clock.advance(Duration::from_millis(4));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(result) = consumers.join_next().await {
+            result.unwrap();
+        }
+    })
+    .await
+    .expect("four milliseconds must release four consumers");
+
+    let mut next = std::pin::pin!(clock.tick());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(next.as_mut(), &mut cx).is_pending());
+    clock.advance(Duration::from_millis(1));
+    assert!(std::future::Future::poll(next.as_mut(), &mut cx).is_ready());
+}
+
 macro_rules! assert_approx {
     ($left:expr, $right:expr) => {{
         let left_val = $left;
@@ -147,7 +219,15 @@ async fn test_multi_idle_to_mixed_time() {
         std::pin::pin!(current),
         std::pin::pin!(future),
     );
-    let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+    struct WakeFlag(AtomicBool);
+    impl std::task::Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+    let waker = std::task::Waker::from(flag.clone());
+    let mut ctx = std::task::Context::from_waker(&waker);
     use std::future::Future;
 
     assert!(past.as_mut().poll(&mut ctx).is_ready());
@@ -155,6 +235,7 @@ async fn test_multi_idle_to_mixed_time() {
     assert!(future.as_mut().poll(&mut ctx).is_pending());
 
     clock.advance(Duration::from_secs(1));
+    assert!(flag.0.load(Ordering::Relaxed));
     assert!(future.as_mut().poll(&mut ctx).is_ready());
 }
 
