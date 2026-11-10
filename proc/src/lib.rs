@@ -613,7 +613,7 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// #[workflow(
 ///     timeout(5s), // Timeout the workflow if it executes for more than 5 seconds
 ///     timeout(duration = 800ms), // ... if more than 800 milliseconds
-///     timeout(duration = two_seconds) // ... if more than 2 seconds
+///     timeout(duration = two_seconds, on_timeout = dynamic(|| "timed out".to_owned()))
 /// )]
 /// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     todo!()
@@ -775,7 +775,7 @@ pub fn taskframe(attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// #[taskframe]
 /// #[workflow(
 ///     condition(MY_PREDICATE), // Run MY_PREDICATE if it returns true -> run the workflow
-///     condition(MY_PREDICATE, MyTaskFrame2), // ... if it returns false -> run MyTaskFrame2
+///     condition(|| false, MyTaskFrame2), // A non-capturing closure can choose the backup
 /// )]
 /// pub async fn MyCoolTaskFrame(ctx: &TaskFrameContext) -> Result<(), String> {
 ///     todo!()

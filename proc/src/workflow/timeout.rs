@@ -3,24 +3,17 @@ use crate::workflow::utils::{ArgumentParser, ValueSource, WorkflowTransform};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, quote};
 use syn::parenthesized;
-use syn::parse::{Parse, ParseBuffer, ParseStream};
+use syn::parse::{Parse, ParseStream};
 
 enum OnTimeoutVariants {
     Constant(syn::Expr),
     Dynamic(syn::Expr),
 }
 
-fn try_dynamic_path(fork: ParseBuffer) -> syn::Result<OnTimeoutVariants> {
-    let ident = fork.parse::<syn::Ident>()?;
+fn parse_dynamic(input: ParseStream) -> syn::Result<OnTimeoutVariants> {
+    input.parse::<syn::Ident>()?;
     let content;
-    parenthesized!(content in fork);
-
-    if ident != "dynamic" {
-        return Err(syn::Error::new_spanned(
-            ident,
-            "Expected 'dynamic' but got something else",
-        ));
-    }
+    parenthesized!(content in input);
 
     let expr = content.parse::<syn::Expr>()?;
     match expr {
@@ -36,8 +29,11 @@ fn try_dynamic_path(fork: ParseBuffer) -> syn::Result<OnTimeoutVariants> {
 
 impl Parse for OnTimeoutVariants {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        if let Ok(value) = try_dynamic_path(input.fork()) {
-            return Ok(value);
+        if input.peek(syn::Ident)
+            && input.peek2(syn::token::Paren)
+            && input.fork().parse::<syn::Ident>()? == "dynamic"
+        {
+            return parse_dynamic(input);
         }
 
         let expr = input.parse()?;
